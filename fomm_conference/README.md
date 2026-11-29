@@ -1,0 +1,79 @@
+# FOMM neural conference
+
+The same video call as LivePortrait's `webrtc_conference`, with the face model
+swapped for the **First Order Motion Model**. It is a separate application:
+nothing here imports from LivePortrait, and the two can run side by side (their
+packet formats differ, so a FOMM client and a LivePortrait client can't join the
+same call).
+
+| | LivePortrait conference | FOMM conference |
+|---|---|---|
+| Sender runs | motion extractor (pose + 21 expression keypoints) | keypoint detector (10 keypoints + Jacobians) |
+| Motion packet | 150 B (70 values) | **130 B** (10 × (2 position + 4 Jacobian)) |
+| Receiver renders | warp + decode to 512×512 | occlusion-aware generator to **256×256** |
+| Face finding | InsightFace + landmarks | OpenCV Haar cascade, smoothed box |
+| Everything else | signaling, WebRTC datachannels, portrait sent once, A/V sync, Opus audio through the translation server | **identical** |
+
+## Run
+
+From the `first-order-model` folder (it needs `modules/` and `config/` next to it):
+
+```bash
+pip install -r fomm_conference/requirements.txt
+
+# signaling server, once, anywhere reachable
+python -m fomm_conference.signaling
+
+# each participant
+python -m fomm_conference.client --room demo --name Alice --avatar face.jpg \
+    --signaling ws://<signaling-host>:8765/ws --speaks es
+```
+
+With no `--avatar` the lobby opens. The checkpoint defaults to
+`checkpoints/vox-adv-cpk.pth` (else `vox-cpk.pth`); override with `--checkpoint`
+and `--config`. `--cpu` works but is slow.
+
+Check the install without a camera, mic or network:
+
+```bash
+python -m fomm_conference.selftest              # --skip codec to skip the model stage
+```
+
+## How the video works
+
+Sender, per frame: Haar-detect the face (every `--det-interval` frames, smoothed
+box between), crop to a square, resize to 256×256, run FOMM's keypoint detector,
+send the 10 keypoint positions and their 2×2 Jacobians as a 130-byte packet.
+
+Receiver, once per peer: crop the received portrait to 256×256 and compute its
+keypoints. Per packet, FOMM's *relative* motion rule:
+
+```
+value_new    = (value_driving − value_initial) · scale + value_source
+jacobian_new = jacobian_driving · inv(jacobian_initial) · jacobian_source
+```
+
+`initial` is the neutral frame: the first packet, or any packet with the
+calibrate flag (**R** in the call). `scale` is the ratio of the two keypoint
+convex hulls, so a small face in the portrait doesn't get a large face's motion.
+
+The portrait is cropped around the face the same way as the webcam, because FOMM
+animates a face-sized crop and is sensitive to framing differences between
+source and driving.
+
+## Audio and translation
+
+Unchanged: Opus (24 kHz, 20 ms) goes to the translation server
+(`--translate-server`, default `ws://192.248.10.47:8770/v1/conf`), which forwards
+it untouched or translates it per listener (**T**, `--translate`, `--speaks`).
+Every voice packet carries the sender's capture timestamp, the same clock as the
+motion packets, so video renders against the voice you hear. See
+`audio_relay.py` and `translation_server/src/conference.py`.
+
+## Known limits
+
+- FOMM renders at 256×256 and its output is softer than LivePortrait's.
+- Haar detection needs a roughly frontal face; with no face for three detections
+  in a row the tile shows "No face detected" and nothing is sent.
+- The expression of the portrait is the "neutral" the video is relative to, so
+  press **R** while facing the camera with a neutral expression for best results.

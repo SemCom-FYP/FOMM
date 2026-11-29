@@ -1,0 +1,15 @@
+# coding: utf-8
+# Extra dependencies for fomm_conference, on top of the first-order-model ones
+# (../requirements.txt: torch, torchvision, numpy, scipy, PyYAML, opencv-python ...).
+# The call needs a GPU for comfortable frame rates; --cpu works but is slow.
+opencv-python>=4.5
+aiortc>=1.9.0
+aiohttp>=3.9
+sounddevice>=0.4.6
+PySide6>=6.5
+PyOgg>=0.6.14a1      # Opus for the voice path (audio_relay.py); bundles libopus on Windows
+soxr>=0.3.7          # streaming mic resampler (falls back to torchaudio without it)
+
+# FOMM's pinned numpy==1.23.3 / torch==1.12.1 are old; the code here also runs on
+# current torch (the checkpoint loader copes with both). aiortc needs a recent
+# Python (3.9+) — use a fresh environment rather than FOMM's original 3.7 one.
