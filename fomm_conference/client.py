@@ -53,9 +53,10 @@ from .opus_codec import SAMPLE_RATE
 from .media import (AVSync, CameraReader, LatestSlot, MicReader,
                     MotionJitterBuffer, SpeakerMixer, list_devices,
                     probe_input_rate)
-from .fomm_codec import (DEFAULT_CONFIG, SMOOTH_BETA, SMOOTH_MIN_CUTOFF, AvatarRenderer,
-                         FommEngine, KeypointSmoother, MotionEncoder, decode_avatar_jpeg,
-                         default_checkpoint, encode_avatar_jpeg, load_avatar_rgb)
+from .fomm_codec import (DEFAULT_CONFIG, JACOBIAN_BLEND, JACOBIAN_MAX_STRETCH, SMOOTH_BETA,
+                         SMOOTH_MIN_CUTOFF, AvatarRenderer, FommEngine, KeypointSmoother,
+                         MotionEncoder, decode_avatar_jpeg, default_checkpoint,
+                         encode_avatar_jpeg, load_avatar_rgb)
 from .peer import DEFAULT_STUN, NeuralPeer, RateMeter, build_ice_servers
 from .signaling import DEFAULT_PORT, SignalingClient
 
@@ -427,7 +428,9 @@ class ConferenceApp:
         smoothing = (KeypointSmoother(self.args.smooth_min_cutoff, self.args.smooth_beta)
                      if self.args.smooth else None)
         return AvatarRenderer(self.engine, rgb, self.args.driving_multiplier,
-                              smoothing=smoothing)
+                              smoothing=smoothing,
+                              jacobian_blend=self.args.jacobian_blend,
+                              jacobian_max_stretch=self.args.jacobian_max_stretch or None)
 
     def _build_self_renderer(self) -> bool:
         """Pay the one-time F/W setup for your own portrait (~2 s on a GPU)."""
@@ -938,6 +941,13 @@ def parse_args(argv=None):
     g.add_argument("--smooth-beta", type=float, default=SMOOTH_BETA,
                    help="How fast smoothing lets go as the face moves: higher keeps quick "
                         f"motion such as lips crisper, lower is steadier (default: {SMOOTH_BETA})")
+    g.add_argument("--jacobian-blend", type=float, default=JACOBIAN_BLEND,
+                   help="Share of each keypoint's local deformation kept, the rest pulled "
+                        "to none: lower smears and tears less on head turns, 1 = untouched "
+                        f"(default: {JACOBIAN_BLEND})")
+    g.add_argument("--jacobian-max-stretch", type=float, default=JACOBIAN_MAX_STRETCH,
+                   help="Largest stretch or squash a keypoint's local deformation may "
+                        f"have, 0 = no limit (default: {JACOBIAN_MAX_STRETCH})")
     g.add_argument("--max-render-fps", type=float, default=0,
                    help="Cap the render rate per remote peer (0 = as fast as the GPU allows)")
     g.add_argument("--decode-every", type=int, default=1, choices=DECODE_EVERY_LEVELS,

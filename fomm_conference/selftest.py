@@ -12,6 +12,7 @@ Stage 3  Opus voice codec round-trip
 Stage 4  FOMM codec: keypoints -> pack -> unpack -> render, needs a checkpoint
 Stage 5  keypoint smoothing: the receiver's One-Euro filter
 Stage 6  crop box: float, with a dead zone against detector noise
+Stage 7  Jacobian taming: clamp and pull towards the identity
 """
 
 import argparse
@@ -243,13 +244,41 @@ def stage_crop():
           x0 >= 0 and y0 >= 0 and crop.shape[0] == crop.shape[1] == side, f"{c.box}")
 
 
+def stage_jacobian():
+    print("\nStage 7: Jacobian taming (clamp + pull to identity)")
+    import torch
+    from .fomm_codec import tame_jacobian
+    eye = torch.eye(2)
+
+    def rot(deg):
+        r = np.radians(deg)
+        return torch.tensor([[np.cos(r), -np.sin(r)], [np.sin(r), np.cos(r)]], dtype=torch.float32)
+
+    out = tame_jacobian(eye.expand(1, 10, 2, 2).clone())
+    check("identity (the calibration frame) is left alone",
+          torch.allclose(out, eye.expand(1, 10, 2, 2), atol=1e-5))
+    plain = rot(20) @ torch.diag(torch.tensor([1.3, 0.9]))
+    check("blend=1, no clamp: untouched",
+          torch.allclose(tame_jacobian(plain, 1.0, None), plain, atol=1e-6))
+    wild = rot(30) @ torch.diag(torch.tensor([4.0, 0.1])) @ rot(-10)
+    s = torch.linalg.svdvals(tame_jacobian(wild, 1.0, 1.5))
+    check("extreme stretch clamped", float(s.max()) <= 1.5 + 1e-4 and float(s.min()) >= 1 / 1.5 - 1e-4,
+          f"singular values {s.tolist()}")
+    r = rot(25)
+    kept = tame_jacobian(r, 1.0, 1.5)
+    check("a pure rotation survives the clamp", torch.allclose(kept, r, atol=1e-5))
+    half = tame_jacobian(plain, 0.5, None)
+    check("blend 0.5 lands half-way to the identity",
+          torch.allclose(half, 0.5 * plain + 0.5 * eye, atol=1e-6))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Self-test for the FOMM conference")
     p.add_argument("--source", default=os.path.join(
         os.path.dirname(HERE), "LivePortrait", "assets", "examples", "source", "s6.jpg"))
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--cpu", action="store_true")
-    p.add_argument("--skip", nargs="*", default=[], choices=["protocol", "sync", "audio", "codec", "smooth", "crop"])
+    p.add_argument("--skip", nargs="*", default=[], choices=["protocol", "sync", "audio", "codec", "smooth", "crop", "jacobian"])
     args = p.parse_args(argv)
 
     if "protocol" not in args.skip:
@@ -264,6 +293,8 @@ def main(argv=None):
         stage_smooth()
     if "crop" not in args.skip:
         stage_crop()
+    if "jacobian" not in args.skip:
+        stage_jacobian()
     print()
     if _failures:
         print(f"{len(_failures)} check(s) FAILED: " + ", ".join(_failures))

@@ -481,6 +481,36 @@ class KeypointSmoother:
         return self._out
 
 
+# ── Jacobian taming ──────────────────────────────────────────────────────────
+
+# The relative Jacobian (driving @ inv(neutral)) is each keypoint's local
+# deformation since calibration. Large or noisy ones smear and tear the face on
+# head turns, so it is first clamped (its singular values kept within
+# [1/JACOBIAN_MAX_STRETCH, JACOBIAN_MAX_STRETCH], rotation untouched), then
+# blended towards the identity, keeping JACOBIAN_BLEND of it. Keypoint positions
+# are not affected: the head still moves, its patches just deform less.
+JACOBIAN_BLEND = 0.75
+JACOBIAN_MAX_STRETCH = 1.5
+
+
+def tame_jacobian(j_rel: torch.Tensor, blend: float = JACOBIAN_BLEND,
+                  max_stretch: Optional[float] = JACOBIAN_MAX_STRETCH) -> torch.Tensor:
+    """Clamp, then pull towards the identity, a (..., 2, 2) batch of relative
+    Jacobians. blend=1 and max_stretch=None leave them as they are."""
+    if max_stretch:
+        if hasattr(torch, "linalg") and hasattr(torch.linalg, "svd"):
+            u, s, vh = torch.linalg.svd(j_rel)
+        else:                                       # torch < 1.8
+            u, s, v = torch.svd(j_rel)
+            vh = v.transpose(-1, -2)
+        s = s.clamp(1.0 / max_stretch, max_stretch)
+        j_rel = u @ torch.diag_embed(s) @ vh
+    if blend != 1.0:
+        eye = torch.eye(2, dtype=j_rel.dtype, device=j_rel.device)
+        j_rel = blend * j_rel + (1.0 - blend) * eye
+    return j_rel
+
+
 # ── receiver ─────────────────────────────────────────────────────────────────
 
 class AvatarRenderer:
@@ -488,15 +518,23 @@ class AvatarRenderer:
 
     Incoming keypoints pass through a One-Euro filter (`smoothing`) before use,
     which removes the detector's frame-to-frame tremble. Pass smoothing=None to
-    render the raw packets."""
+    render the raw packets.
+
+    Each relative Jacobian is then tamed (see `tame_jacobian`): clamped to
+    `jacobian_max_stretch` and blended towards the identity by `jacobian_blend`.
+    The defaults leave them untouched; the client passes its own settings."""
 
     def __init__(self, engine: FommEngine, source_rgb: np.ndarray,
                  driving_multiplier: float = 1.0, adapt_scale: bool = True,
-                 smoothing: Optional[KeypointSmoother] = None):
+                 smoothing: Optional[KeypointSmoother] = None,
+                 jacobian_blend: float = 1.0,
+                 jacobian_max_stretch: Optional[float] = None):
         self.engine = engine
         self.driving_multiplier = driving_multiplier
         self.adapt_scale = adapt_scale
         self._smoother = smoothing
+        self.jacobian_blend = jacobian_blend
+        self.jacobian_max_stretch = jacobian_max_stretch
 
         rgb = cv2.resize(center_square(source_rgb), (RENDER_SIZE, RENDER_SIZE),
                          interpolation=cv2.INTER_AREA)
@@ -557,11 +595,12 @@ class AvatarRenderer:
             if new_ref:
                 self._set_reference(value, jacobian)
             ref = self._ref
+            j_rel = tame_jacobian(torch.matmul(jacobian, ref["jacobian_inv"]),
+                                  self.jacobian_blend, self.jacobian_max_stretch)
             kp_driving = {
                 "value": ((value - ref["value"]) * ref["scale"] * self.driving_multiplier
                           + self.kp_source["value"]),
-                "jacobian": torch.matmul(torch.matmul(jacobian, ref["jacobian_inv"]),
-                                         self.kp_source["jacobian"]),
+                "jacobian": torch.matmul(j_rel, self.kp_source["jacobian"]),
             }
             out = self.engine.generator(self.source, kp_source=self.kp_source,
                                         kp_driving=kp_driving)
