@@ -113,10 +113,12 @@ class AudioRelay:
                  on_voice: Callable[[str, int, np.ndarray, bool], None],
                  on_tx: Optional[Callable[[int], None]] = None,
                  on_rx: Optional[Callable[[str, int], None]] = None,
+                 on_caption: Optional[Callable[[str, int, str], None]] = None,
                  on_notice: Optional[Callable[[str], None]] = None):
         self.url, self.room, self.name = url, room, name
         self.speaks, self.hear, self.token = speaks, hear, token
         self.on_voice, self.on_tx, self.on_rx = on_voice, on_tx, on_rx
+        self.on_caption = on_caption        # (speaker id, utterance, translated text)
         self.on_notice = on_notice or (lambda msg: None)
         self.transport = transport                      # "rtc" (WebRTC, WebSocket fallback) | "ws"
         self.ice_servers = ice_servers
@@ -379,7 +381,12 @@ class AudioRelay:
             await self._rtc_close()
         elif kind == "error":
             self.on_notice(f"Voice server: {ev.get('message', ev.get('code'))}")
-        elif kind == "utterance_end":
-            log.info("[%s] heard: %s", ev.get("speaker"), ev.get("target_text"))
+        elif kind in ("text", "utterance_end"):
+            # Both carry the utterance's whole translation so far.
+            speaker, translation = ev.get("speaker"), ev.get("target_text")
+            if kind == "utterance_end":
+                log.info("[%s] heard: %s", speaker, translation)
+            if speaker and translation and self.on_caption is not None:
+                self.on_caption(speaker, ev.get("utterance", 0), translation)
         elif kind == "joined":
             log.info("voice relay joined room %r", ev.get("room"))

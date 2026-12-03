@@ -82,6 +82,10 @@ Every voice packet carries the sender's capture timestamp, the same clock as the
 motion packets, so video renders against the voice you hear. See
 `audio_relay.py` and `translation_server/src/conference.py`.
 
+While someone is being translated for you, the translated text appears as a
+caption on their tile and stays until a few seconds after their translated voice
+ends. Voices you hear untranslated have no captions.
+
 ## Known limits
 
 - FOMM renders at 256×256 and its output is softer than LivePortrait's.

@@ -26,6 +26,9 @@ or translated.
 
 Your portrait can be changed during the call (I): the new one is sent to
 everyone in the room over the same reliable channel as the first.
+
+Whoever is being translated for you also gets captions on their tile: the
+translated text the server sends along with the voice.
 """
 
 import argparse
@@ -80,11 +83,48 @@ AV_SYNC_SLACK_MS = 10
 VOICE_BUFFER_S = 30.0
 MIC_CHUNK_MS = 20            # one Opus frame
 
+CAPTION_HOLD_S = 5.0         # a caption stays this long after its voice ends
+CAPTION_KEEP = 3             # utterances kept; the tile shows the newest lines
+
 # Cycle for the "Render" control (D): 1 decodes every due packet, N>1 decodes
 # only every Nth and reuses the previous frame otherwise — see webcam_inference.py's
 # --decode_every, which this mirrors. Trades a peer's own update rate for GPU time
 # the round-robin can spend on the rest of the room (and on self-preview).
 DECODE_EVERY_LEVELS = [1, 2, 3, 4]
+
+
+class CaptionTrack:
+    """The translated text of one participant's recent speech. Written by the
+    event loop, read by the GUI."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._parts: dict = {}              # utterance number -> text, oldest first
+        self._until = 0.0
+
+    def update(self, utterance: int, text: str):
+        """New or longer text for an utterance."""
+        with self._lock:
+            now = time.monotonic()
+            if now > self._until:
+                self._parts.clear()         # the old caption had already gone
+            self._parts[utterance] = text.strip()
+            while len(self._parts) > CAPTION_KEEP:
+                del self._parts[next(iter(self._parts))]
+            self._until = now + CAPTION_HOLD_S
+
+    def keep_alive(self):
+        """The translated voice is still playing: don't let the text expire."""
+        with self._lock:
+            now = time.monotonic()
+            if now <= self._until:
+                self._until = now + CAPTION_HOLD_S
+
+    def text(self) -> str:
+        with self._lock:
+            if time.monotonic() > self._until:
+                return ""
+            return " ".join(self._parts.values())
 
 
 @dataclass
@@ -101,6 +141,7 @@ class RemoteState:
         default_factory=lambda: MotionJitterBuffer(maxlen=400))
     av_sync: AVSync = field(default_factory=AVSync)
     voice_translated: bool = False       # the voice you hear from them is translated
+    captions: CaptionTrack = field(default_factory=CaptionTrack)
     sync_drift_ms: float = 0.0
     frames_rendered: int = 0
     render_ms: float = 0.0
@@ -183,6 +224,7 @@ class ConferenceApp:
                 bitrate_kbps=args.opus_kbps, transport=args.voice_transport,
                 ice_servers=self.ice_servers, on_voice=self._on_voice,
                 on_tx=self._tx_audio.add, on_rx=self._on_voice_rx,
+                on_caption=self._on_caption,
                 on_notice=self._notices.put)
             self.speaker = SpeakerMixer(SAMPLE_RATE, device=args.output_device)
 
@@ -291,6 +333,11 @@ class ConferenceApp:
         peer = self.peers.get(peer_id)
         if peer is not None:
             peer.stats_rx.add_audio(nbytes)
+
+    def _on_caption(self, peer_id: str, utterance: int, text: str):
+        remote = self.remotes.get(peer_id)
+        if remote is not None:
+            remote.captions.update(utterance, text)
 
     def cycle_decode_every(self):
         """D in the call: 1 -> 2 -> 3 -> 4 -> back to 1 (full rate)."""
@@ -766,7 +813,11 @@ class ConferenceApp:
                 subtitle += f"   → {self.args.hear}"
         else:
             subtitle = ""
+        if (remote.voice_translated and self.speaker is not None
+                and self.speaker.backlog_ms(remote.peer_id) > 0):
+            remote.captions.keep_alive()
         return ui.Tile(title=remote.name, image=image, subtitle=subtitle,
+                       caption=remote.captions.text(),
                        status=remote.status or "waiting…",
                        accent=ui.GREEN if remote.renderer is not None else ui.AMBER)
 

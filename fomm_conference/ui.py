@@ -35,7 +35,8 @@ from PySide6.QtCore import (QEventLoop, QPointF, QRectF, QRegularExpression, QSi
                             QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QKeySequence,
                            QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
-                           QRegularExpressionValidator, QShortcut)
+                           QRegularExpressionValidator, QShortcut, QTextLayout,
+                           QTextOption)
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
                                QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
@@ -125,6 +126,7 @@ class Tile:
     inset_label: str = ""
     badge: str = ""                      # chip in the top-left corner
     badge_color: str = ACCENT
+    caption: str = ""                    # translated speech, above the name
 
 
 @dataclass(frozen=True)
@@ -337,6 +339,50 @@ def _button(text: str, kind: str = "default") -> QPushButton:
 
 # ── tiles ────────────────────────────────────────────────────────────────────
 
+def _caption_lines(text: str, font: QFont, width: float, max_lines: int) -> list:
+    """The last `max_lines` lines of `text` wrapped to `width`. Qt does the
+    breaking, so scripts written without spaces wrap too."""
+    layout = QTextLayout(text, font)
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(option)
+    units = text.encode("utf-16-le")                # Qt counts in UTF-16 units
+    lines = []
+    layout.beginLayout()
+    while True:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(width)
+        start, end = line.textStart(), line.textStart() + line.textLength()
+        lines.append(units[2 * start:2 * end].decode("utf-16-le", "ignore").strip())
+    layout.endLayout()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+        lines[0] = "…" + lines[0]
+    return lines
+
+
+def _paint_caption(p: QPainter, text: str, r: QRectF, bottom: float):
+    """Subtitle box centred in tile `r`, its lower edge at `bottom`."""
+    s = r.width()
+    font = _font(15 if s >= 300 else 13, True)
+    fm = QFontMetrics(font)
+    lines = _caption_lines(text, font, s - 56, 3 if s >= 300 else 2)
+    if not lines:
+        return
+    line_h = fm.height() + 2
+    w = min(s - 24, max(fm.horizontalAdvance(x) for x in lines) + 24)
+    box = QRectF(r.center().x() - w / 2, bottom - line_h * len(lines) - 10,
+                 w, line_h * len(lines) + 10)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(0, 0, 0, 185))
+    p.drawRoundedRect(box, 8, 8)
+    for i, line in enumerate(lines):
+        _text(p, QRectF(box.left() + 4, box.top() + 5 + i * line_h, box.width() - 8, line_h),
+              line, font, TEXT, Qt.AlignCenter)
+
+
 def paint_tile(p: QPainter, t: Tile, r: QRectF):
     s = r.width()
     radius = max(8.0, s / 24)
@@ -410,6 +456,8 @@ def paint_tile(p: QPainter, t: Tile, r: QRectF):
     p.drawEllipse(QPointF(pill.left() + 14, name_y), 5, 5)
     _text(p, QRectF(pill.left() + 26, pill.top(), pill.width() - 26, 28), name, name_font,
           TEXT, Qt.AlignLeft | Qt.AlignVCenter)
+    if t.caption:
+        _paint_caption(p, t.caption, r, pill.top() - 8)
     for i, line in enumerate(stats):
         _text(p, QRectF(r.left() + 14, name_y + 17 + 17 * i, s - 28, 17), line, stats_font,
               AMBER, Qt.AlignLeft | Qt.AlignVCenter, shadow=True)
