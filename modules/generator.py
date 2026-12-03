@@ -76,6 +76,7 @@ class OcclusionAwareGenerator(nn.Module):
             else:
                 occlusion_map = None
             deformation = dense_motion['deformation']
+            output_dict['deformation'] = deformation
             out = self.deform_input(out, deformation)
 
             if occlusion_map is not None:

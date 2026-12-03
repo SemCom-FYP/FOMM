@@ -30,12 +30,14 @@ import logging
 import os
 import sys
 import threading
+import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 import yaml
 
 FOMM_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -511,6 +513,110 @@ def tame_jacobian(j_rel: torch.Tensor, blend: float = JACOBIAN_BLEND,
     return j_rel
 
 
+# ── background fix ───────────────────────────────────────────────────────────
+
+# FOMM warps the whole portrait, so the background wobbles with the head. The
+# person is segmented out of the portrait once; each frame, that mask is warped
+# by the generator's own deformation field and only the person is taken from the
+# generated frame, over a fixed background plate (the portrait with the person
+# inpainted away, which shows only where the head has moved off its old place).
+SEGMENTERS = ("auto", "mediapipe", "rembg")
+# Width, in px of the 256 frame, of the band just inside the person's edge where
+# FOMM's occlusion map decides: where the generator could not warp the portrait
+# (it is inventing pixels, e.g. a smear where the head just was), the band shows
+# the background plate instead.
+BG_EDGE_BAND = 15
+
+# MediaPipe 1.x only has the Tasks API, which takes its model as a file.
+SELFIE_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/image_segmenter/"
+                    "selfie_segmenter/float16/latest/selfie_segmenter.tflite")
+SELFIE_MODEL_PATH = os.path.join(os.path.expanduser("~"), ".fomm_conference", "models",
+                                 "selfie_segmenter.tflite")
+
+_seg_lock = threading.Lock()
+_seg_state: dict = {}           # name -> segment function, or name -> None if unavailable
+
+
+def _selfie_model() -> bytes:
+    """The selfie segmentation model, downloaded on first use."""
+    if not os.path.exists(SELFIE_MODEL_PATH):
+        log.info("downloading the selfie segmentation model to %s", SELFIE_MODEL_PATH)
+        with urllib.request.urlopen(SELFIE_MODEL_URL, timeout=60) as response:
+            data = response.read()
+        os.makedirs(os.path.dirname(SELFIE_MODEL_PATH), exist_ok=True)
+        part = SELFIE_MODEL_PATH + ".part"      # never leave a half-written model
+        with open(part, "wb") as f:
+            f.write(data)
+        os.replace(part, SELFIE_MODEL_PATH)
+    with open(SELFIE_MODEL_PATH, "rb") as f:
+        return f.read()
+
+
+def _load_mediapipe():
+    import mediapipe as mp
+    if hasattr(mp, "solutions"):                # the older API
+        seg = mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=0)
+        return lambda rgb: np.asarray(seg.process(rgb).segmentation_mask, dtype=np.float32)
+    from mediapipe.tasks.python import BaseOptions, vision
+    seg = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
+        base_options=BaseOptions(model_asset_buffer=_selfie_model()),
+        output_confidence_masks=True, output_category_mask=False))
+
+    def run(rgb):
+        masks = seg.segment(mp.Image(image_format=mp.ImageFormat.SRGB,
+                                     data=rgb)).confidence_masks
+        # One mask is the person; with several, the first is the background.
+        m = np.array(masks[0].numpy_view(), dtype=np.float32)
+        m = m[..., 0] if m.ndim == 3 else m
+        return m if len(masks) == 1 else 1.0 - m
+    return run
+
+
+def _load_segmenter(name: str):
+    """A function RGB uint8 -> person probability HxW float32, or None."""
+    if name == "mediapipe":
+        return _load_mediapipe()
+    if name == "rembg":
+        from rembg import new_session, remove
+        session = new_session("u2net_human_seg")    # fetched to ~/.u2net on first use
+
+        def run(rgb):
+            m = np.asarray(remove(rgb, session=session, only_mask=True))
+            return (m[..., 0] if m.ndim == 3 else m).astype(np.float32) / 255.0
+        return run
+    raise ValueError(f"unknown segmenter {name!r}")
+
+
+def segment_person(rgb: np.ndarray, segmenter: str = "auto") -> Optional[np.ndarray]:
+    """Soft person mask (HxW float32 in [0, 1]) of an RGB portrait, or None when
+    no segmenter is installed. "auto" tries MediaPipe, then rembg."""
+    names = ("mediapipe", "rembg") if segmenter == "auto" else (segmenter,)
+    with _seg_lock:
+        for name in names:
+            if name not in _seg_state:
+                try:
+                    _seg_state[name] = _load_segmenter(name)
+                except Exception as exc:
+                    _seg_state[name] = None
+                    log.info("%s segmentation unavailable (%s: %s)", name,
+                             type(exc).__name__, exc)
+            fn = _seg_state[name]
+            if fn is None:
+                continue
+            try:
+                return cv2.resize(fn(np.ascontiguousarray(rgb)), rgb.shape[1::-1],
+                                  interpolation=cv2.INTER_LINEAR)
+            except Exception as exc:
+                log.warning("%s segmentation failed: %s", name, exc)
+    return None
+
+
+def _background_plate(bgr: np.ndarray, person: np.ndarray) -> np.ndarray:
+    """The portrait with the person inpainted away."""
+    hole = cv2.dilate((person > 0.1).astype(np.uint8) * 255, np.ones((9, 9), np.uint8))
+    return cv2.inpaint(bgr, hole, 5, cv2.INPAINT_TELEA)
+
+
 # ── receiver ─────────────────────────────────────────────────────────────────
 
 class AvatarRenderer:
@@ -522,13 +628,19 @@ class AvatarRenderer:
 
     Each relative Jacobian is then tamed (see `tame_jacobian`): clamped to
     `jacobian_max_stretch` and blended towards the identity by `jacobian_blend`.
-    The defaults leave them untouched; the client passes its own settings."""
+    The defaults leave them untouched; the client passes its own settings.
+
+    With a `segmenter` (see SEGMENTERS) the background is held still: only the
+    person, warped along with the face, comes from the generated frame, over a
+    fixed plate made from the portrait. Without one, or when no segmentation
+    package is installed, the whole generated frame is shown as before."""
 
     def __init__(self, engine: FommEngine, source_rgb: np.ndarray,
                  driving_multiplier: float = 1.0, adapt_scale: bool = True,
                  smoothing: Optional[KeypointSmoother] = None,
                  jacobian_blend: float = 1.0,
-                 jacobian_max_stretch: Optional[float] = None):
+                 jacobian_max_stretch: Optional[float] = None,
+                 segmenter: Optional[str] = None):
         self.engine = engine
         self.driving_multiplier = driving_multiplier
         self.adapt_scale = adapt_scale
@@ -543,8 +655,62 @@ class AvatarRenderer:
             self.source = engine.to_tensor(rgb)
             self.kp_source = engine.kp_detector(self.source)
 
+        self._person: Optional[torch.Tensor] = None     # 1x1xHxW soft mask
+        self._plate: Optional[torch.Tensor] = None      # 1x3xHxW background
+        self.fix_background = bool(segmenter)
+        if segmenter:
+            self._prepare_background(rgb, segmenter)
+
         self._ref: Optional[dict] = None
         self.last_frame_bgr = self.source_bgr_256       # until the first render
+
+    def set_background_fix(self, enabled: bool, segmenter: str = "auto") -> bool:
+        """Turn the still background on or off. The portrait is segmented the
+        first time it is turned on. False if that was not possible."""
+        if enabled and self._person is None:
+            rgb = cv2.cvtColor(self.source_bgr_256, cv2.COLOR_BGR2RGB)
+            self._prepare_background(rgb, segmenter)
+        self.fix_background = enabled and self._person is not None
+        return self.fix_background == enabled
+
+    def _prepare_background(self, rgb: np.ndarray, segmenter: str) -> None:
+        """Segment the portrait once and build the fixed background plate."""
+        person = segment_person(rgb, segmenter)
+        if person is None:
+            log.warning("background fix off: no segmenter available "
+                        "(pip install mediapipe, or rembg)")
+            return
+        # Sharpen the soft probabilities a little, then feather the edge.
+        person = np.clip((person - 0.25) / 0.5, 0.0, 1.0).astype(np.float32)
+        person = cv2.GaussianBlur(person, (5, 5), 0)
+        share = float(person.mean())
+        if not 0.02 < share < 0.98:
+            log.warning("background fix off: the portrait's person mask covers %.0f%% "
+                        "of it", share * 100)
+            return
+        plate = cv2.cvtColor(_background_plate(self.source_bgr_256, person),
+                             cv2.COLOR_BGR2RGB)
+        with self.engine.lock:
+            self._person = torch.from_numpy(person)[None, None].to(self.engine.device)
+            self._plate = self.engine.to_tensor(plate)
+
+    def _composite(self, out: dict) -> torch.Tensor:
+        """The generated person over the still background plate."""
+        prediction = out["prediction"]
+        deformation = out.get("deformation")
+        if not self.fix_background or self._person is None or deformation is None:
+            return prediction
+        # The person mask goes through the same warp as the portrait's pixels.
+        alpha = self.engine.generator.deform_input(self._person, deformation)
+        occlusion = out.get("occlusion_map")
+        if occlusion is not None:
+            occlusion = F.interpolate(occlusion, size=alpha.shape[2:], mode="bilinear",
+                                      align_corners=False)
+            k = BG_EDGE_BAND
+            # 1 well inside the person, 0 in the band at its edge and beyond.
+            core = 1.0 - F.max_pool2d(1.0 - alpha, k, stride=1, padding=k // 2)
+            alpha = alpha * (core + (1.0 - core) * occlusion)
+        return alpha * prediction + (1.0 - alpha) * self._plate
 
     def reset_reference(self) -> None:
         with self.engine.lock:
@@ -604,7 +770,7 @@ class AvatarRenderer:
             }
             out = self.engine.generator(self.source, kp_source=self.kp_source,
                                         kp_driving=kp_driving)
-            img = out["prediction"][0].permute(1, 2, 0).detach().cpu().numpy()
+            img = self._composite(out)[0].permute(1, 2, 0).detach().cpu().numpy()
 
         rgb = (np.clip(img, 0, 1) * 255).astype(np.uint8)
         self.last_frame_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)

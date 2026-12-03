@@ -53,10 +53,10 @@ from .opus_codec import SAMPLE_RATE
 from .media import (AVSync, CameraReader, LatestSlot, MicReader,
                     MotionJitterBuffer, SpeakerMixer, list_devices,
                     probe_input_rate)
-from .fomm_codec import (DEFAULT_CONFIG, JACOBIAN_BLEND, JACOBIAN_MAX_STRETCH, SMOOTH_BETA,
-                         SMOOTH_MIN_CUTOFF, AvatarRenderer, FommEngine, KeypointSmoother,
-                         MotionEncoder, decode_avatar_jpeg, default_checkpoint,
-                         encode_avatar_jpeg, load_avatar_rgb)
+from .fomm_codec import (DEFAULT_CONFIG, JACOBIAN_BLEND, JACOBIAN_MAX_STRETCH, SEGMENTERS,
+                         SMOOTH_BETA, SMOOTH_MIN_CUTOFF, AvatarRenderer, FommEngine,
+                         KeypointSmoother, MotionEncoder, decode_avatar_jpeg,
+                         default_checkpoint, encode_avatar_jpeg, load_avatar_rgb)
 from .peer import DEFAULT_STUN, NeuralPeer, RateMeter, build_ice_servers
 from .signaling import DEFAULT_PORT, SignalingClient
 
@@ -199,6 +199,7 @@ class ConferenceApp:
         # the call; the renderer is built on first use if it starts off.
         self.self_renderer: Optional[AvatarRenderer] = None
         self.self_preview = False                   # rendering your own avatar right now
+        self.fix_background = args.fix_background is not False  # B in the call
         self._self_building = False
         self._notices: "queue.Queue[str]" = queue.Queue()
         if args.preview_self:
@@ -430,7 +431,37 @@ class ConferenceApp:
         return AvatarRenderer(self.engine, rgb, self.args.driving_multiplier,
                               smoothing=smoothing,
                               jacobian_blend=self.args.jacobian_blend,
-                              jacobian_max_stretch=self.args.jacobian_max_stretch or None)
+                              jacobian_max_stretch=self.args.jacobian_max_stretch or None,
+                              segmenter=self.args.segmenter if self.fix_background else None)
+
+    def toggle_background_fix(self):
+        """Turn the still background (and so person segmentation) on or off."""
+        self.fix_background = not self.fix_background
+        ui.save_prefs(fix_background=self.fix_background)   # remembered next time
+        self._notices.put("Background fix on" if self.fix_background
+                          else "Background fix off")
+        # Off the UI thread: turning it on may have to segment every portrait.
+        threading.Thread(target=self._apply_background_fix, daemon=True).start()
+
+    def _apply_background_fix(self):
+        """Bring every renderer in line with the current setting."""
+        renderers = [self.self_renderer] + [r.renderer for r in list(self.remotes.values())]
+        failed = False
+        for renderer in renderers:
+            if renderer is None:
+                continue
+            try:
+                failed |= not renderer.set_background_fix(self.fix_background,
+                                                          self.args.segmenter)
+            except Exception as exc:
+                log.warning("background fix failed: %s", exc)
+                failed = True
+        if failed:
+            self._notices.put("Background fix unavailable for a portrait — see the log")
+
+    def _catch_up_background(self, renderer: AvatarRenderer):
+        if renderer.fix_background != self.fix_background:
+            self._apply_background_fix()
 
     def _build_self_renderer(self) -> bool:
         """Pay the one-time F/W setup for your own portrait (~2 s on a GPU)."""
@@ -444,6 +475,7 @@ class ConferenceApp:
         finally:
             self._self_building = False
         self.self_preview = True
+        self._catch_up_background(self.self_renderer)
         return True
 
     def set_self_preview(self, enabled: bool):
@@ -487,6 +519,7 @@ class ConferenceApp:
                     renderer = self._new_renderer(rgb)
                     renderer.inherit_reference(previous)
                     self.self_renderer = renderer
+                    self._catch_up_background(renderer)
                 self.avatar_rgb, self.args.avatar = rgb, path
                 # Peers belong to the event loop, so the hand-over happens there.
                 if self.loop is not None:
@@ -528,6 +561,7 @@ class ConferenceApp:
                 return                      # an even newer portrait has arrived
             remote.renderer = renderer
             remote.status = ""
+        self._catch_up_background(renderer)
         log.info("[%s] avatar ready", remote.name)
 
     # ── peer lifecycle ───────────────────────────────────────────────────────
@@ -735,6 +769,8 @@ class ConferenceApp:
                 self.set_self_preview(not self.self_preview)
             elif action == "decode_every":
                 self.cycle_decode_every()
+            elif action == "background":
+                self.toggle_background_fix()
             elif action == "selfview":
                 self.self_view = "camera" if self.self_view == "avatar" else "avatar"
                 win.toast("Showing your camera" if self.self_view == "camera"
@@ -761,6 +797,9 @@ class ConferenceApp:
                        else f"Render: 1/{self.decode_every} rate")
         controls.append(ui.Control("D", render_label, "decode_every",
                                    "toggle_on" if self.decode_every > 1 else "default"))
+        controls.append(ui.Control(
+            "B", f"Background fix: {'on' if self.fix_background else 'off'}", "background",
+            "toggle_on" if self.fix_background else "default"))
         controls.append(ui.Control(
             "I", "Changing image…" if self._avatar_changing else "Change image",
             "change_image"))
@@ -948,6 +987,13 @@ def parse_args(argv=None):
     g.add_argument("--jacobian-max-stretch", type=float, default=JACOBIAN_MAX_STRETCH,
                    help="Largest stretch or squash a keypoint's local deformation may "
                         f"have, 0 = no limit (default: {JACOBIAN_MAX_STRETCH})")
+    g.add_argument("--fix-background", action=argparse.BooleanOptionalAction, default=None,
+                   help="Hold the portrait's background still: only the person comes from "
+                        "FOMM, over a fixed plate (needs mediapipe or rembg; toggle with B "
+                        "in the call; default: on, or your last choice)")
+    g.add_argument("--segmenter", choices=SEGMENTERS, default="auto",
+                   help="Person segmentation for --fix-background, run once per portrait "
+                        "(auto = MediaPipe, else rembg)")
     g.add_argument("--max-render-fps", type=float, default=0,
                    help="Cap the render rate per remote peer (0 = as fast as the GPU allows)")
     g.add_argument("--decode-every", type=int, default=1, choices=DECODE_EVERY_LEVELS,
@@ -1013,6 +1059,8 @@ def main(argv=None):
         print(list_devices())
         return 0
     ui.ensure_app()
+    if args.fix_background is None:
+        args.fix_background = ui.load_prefs().get("fix_background", True)
     if args.lobby or not args.avatar:
         prefs = ui.load_prefs()
         result = ui.run_lobby(

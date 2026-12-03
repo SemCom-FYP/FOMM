@@ -11,6 +11,8 @@ sounddevice>=0.4.6
 PySide6>=6.5
 PyOgg>=0.6.14a1      # Opus for the voice path (audio_relay.py); bundles libopus on Windows
 soxr>=0.3.7          # streaming mic resampler (falls back to torchaudio without it)
+mediapipe            # person segmentation for --fix-background (optional; or install
+# rembg              #   rembg instead; without either the background moves with the head)
 
 # FOMM's pinned numpy==1.23.3 / torch==1.12.1 are old; the code here also runs on
 # current torch (the checkpoint loader copes with both). aiortc needs a recent
