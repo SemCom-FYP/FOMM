@@ -11,6 +11,7 @@ Stage 2  A/V sync: motion queues until the audio playhead reaches it
 Stage 3  Opus voice codec round-trip
 Stage 4  FOMM codec: keypoints -> pack -> unpack -> render, needs a checkpoint
 Stage 5  keypoint smoothing: the receiver's One-Euro filter
+Stage 6  crop box: float, with a dead zone against detector noise
 """
 
 import argparse
@@ -202,13 +203,53 @@ def stage_smooth():
           not np.allclose(wrapped, base_v + 0.01) and not np.allclose(wrapped, base_v))
 
 
+def stage_crop():
+    print("\nStage 6: crop box (float, dead zone)")
+    from .fomm_codec import _BoxCropper
+    rng = np.random.default_rng(2)
+    shape = (480, 640, 3)
+    face = 150.0                                    # face size, px
+
+    def feed(c, cx, cy, size, jitter=3.0):
+        c._frame_face(cx + rng.normal(0, jitter), cy + rng.normal(0, jitter),
+                      size * (1 + rng.normal(0, 0.015)), shape)
+        return c.box
+
+    # A still face with detector-like noise: the crop must not move at all.
+    c = _BoxCropper()
+    boxes = {feed(c, 320, 240, face) for _ in range(200)}
+    check("still face: crop holds still", len(boxes) == 1, f"{len(boxes)} distinct boxes")
+
+    # A real move: the box follows, then settles centred on the face and stops.
+    c = _BoxCropper()
+    for _ in range(10):
+        feed(c, 320, 240, face)
+    for i in range(1, 11):
+        feed(c, 320 + 8 * i, 240, face)             # 80 px to the right in 10 frames
+    tail = [feed(c, 400, 240, face) for _ in range(60)]
+    x0, y0, side = tail[-1]
+    off = abs(x0 + side / 2 - 400)
+    check("moved face: crop re-centres", off < 0.04 * side, f"{off:.1f} px off")
+    check("moved face: crop then stops", len(set(tail[-30:])) == 1,
+          f"{len(set(tail[-30:]))} distinct boxes in the last 30 frames")
+
+    # Near the frame edge the crop stays inside the image.
+    c = _BoxCropper()
+    for _ in range(20):
+        x0, y0, side = feed(c, 20, 20, 300)
+    frame = np.zeros(shape, np.uint8)
+    crop = c.crop(frame)
+    check("crop stays inside the frame",
+          x0 >= 0 and y0 >= 0 and crop.shape[0] == crop.shape[1] == side, f"{c.box}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Self-test for the FOMM conference")
     p.add_argument("--source", default=os.path.join(
         os.path.dirname(HERE), "LivePortrait", "assets", "examples", "source", "s6.jpg"))
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--cpu", action="store_true")
-    p.add_argument("--skip", nargs="*", default=[], choices=["protocol", "sync", "audio", "codec", "smooth"])
+    p.add_argument("--skip", nargs="*", default=[], choices=["protocol", "sync", "audio", "codec", "smooth", "crop"])
     args = p.parse_args(argv)
 
     if "protocol" not in args.skip:
@@ -221,6 +262,8 @@ def main(argv=None):
         stage_codec(args.source, args.checkpoint, args.cpu)
     if "smooth" not in args.skip:
         stage_smooth()
+    if "crop" not in args.skip:
+        stage_crop()
     print()
     if _failures:
         print(f"{len(_failures)} check(s) FAILED: " + ", ".join(_failures))

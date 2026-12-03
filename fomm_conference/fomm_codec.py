@@ -127,44 +127,83 @@ def _load_checkpoint(path: str):
 
 # ── face finding ─────────────────────────────────────────────────────────────
 
-def _square_box(cx: float, cy: float, side: float, shape) -> tuple:
-    """(x0, y0, side) of a square centred on (cx, cy), kept inside the frame."""
+# Crop dead zone. FOMM reads any shift or zoom of the crop as head motion, so the
+# box holds still while the face stays near where it was framed: the centre may
+# drift CROP_DEAD_ZONE of the crop's side, and the face size CROP_SIZE_DEAD_ZONE
+# of it, before the box follows. Detector noise then never reaches the keypoints,
+# and small real head motion is rendered as head motion.
+CROP_DEAD_ZONE = 0.06
+CROP_SIZE_DEAD_ZONE = 0.08
+
+
+def _clamp_box(box: np.ndarray, shape) -> np.ndarray:
+    """A float (cx, cy, side) square kept inside the frame."""
     H, W = shape[:2]
-    side = int(min(side, W, H))
-    return (int(min(max(cx - side / 2, 0), W - side)),
-            int(min(max(cy - side / 2, 0), H - side)), side)
+    side = min(float(box[2]), W, H)
+    return np.array([min(max(box[0], side / 2), W - side / 2),
+                     min(max(box[1], side / 2), H - side / 2), side])
 
 
 class _BoxCropper:
-    """Shared box bookkeeping: framing, smoothing, cropping, reset."""
+    """Shared box bookkeeping: framing, smoothing, cropping, reset.
+
+    The box is kept in floats as (centre x, centre y, side) and rounded only
+    when the frame is sliced. It moves in steps: while the detected face stays
+    inside the dead zone it holds still; once the face leaves it, the box eases
+    (by `smoothing` per frame) to the latest out-of-zone target and stops there
+    exactly, so it neither creeps after noise nor parks off-centre."""
 
     def __init__(self, margin: float = FACE_MARGIN, smoothing: float = 0.4,
-                 lift: float = FACE_LIFT):
+                 lift: float = FACE_LIFT, dead_zone: float = CROP_DEAD_ZONE,
+                 size_dead_zone: float = CROP_SIZE_DEAD_ZONE):
         self.margin = margin
         self.lift = lift
         self.smoothing = smoothing
-        self.box: Optional[tuple] = None            # (x0, y0, side)
+        self.dead_zone = dead_zone
+        self.size_dead_zone = size_dead_zone
+        self._box: Optional[np.ndarray] = None      # float (cx, cy, side)
+        self._goal: Optional[np.ndarray] = None     # where the box is easing to
+
+    @property
+    def box(self) -> Optional[tuple]:
+        """The crop as integer (x0, y0, side), or None before a face is found."""
+        if self._box is None:
+            return None
+        cx, cy, side = self._box
+        s = int(round(side))
+        return int(round(cx - side / 2)), int(round(cy - side / 2)), s
 
     def _frame_face(self, cx: float, cy: float, size: float, shape) -> None:
         """Move the crop towards a face centred on (cx, cy), `size` across."""
-        self._update(_square_box(cx, cy - self.lift * size,
-                                 size * (1 + self.margin), shape))
+        self._update(_clamp_box(np.array([cx, cy - self.lift * size,
+                                          size * (1 + self.margin)]), shape))
 
-    def _update(self, box: tuple) -> None:
-        if self.box is None:
-            self.box = box
-        else:
+    def _update(self, target: np.ndarray) -> None:
+        if self._box is None:
+            self._box, self._goal = target, None
+            return
+        side = self._box[2]
+        shift = float(np.abs(target[:2] - self._box[:2]).max()) / side
+        zoom = abs(float(target[2]) - side) / side
+        if shift > self.dead_zone or zoom > self.size_dead_zone:
+            self._goal = target
+        if self._goal is not None:
             a = self.smoothing
-            self.box = tuple(int(a * n + (1 - a) * o) for n, o in zip(box, self.box))
+            self._box = a * self._goal + (1 - a) * self._box
+            if np.abs(self._goal - self._box).max() < 0.5:      # within half a pixel
+                self._box, self._goal = self._goal, None
 
     def crop(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
-        if self.box is None:
+        box = self.box
+        if box is None:
             return None
-        x0, y0, side = self.box
+        x0, y0, side = box
+        H, W = frame_bgr.shape[:2]
+        x0, y0 = min(max(x0, 0), W - side), min(max(y0, 0), H - side)
         return frame_bgr[y0:y0 + side, x0:x0 + side]
 
     def reset(self):
-        self.box = None
+        self._box = self._goal = None
 
 
 class FaceCropper(_BoxCropper):
