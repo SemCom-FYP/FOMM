@@ -758,6 +758,7 @@ class LobbyResult:
     signaling: str
     created: bool                        # True: "create room", False: "join room"
     preview_self: bool = True            # render your own avatar during the call
+    translate_server: str = ""           # voice/translation server endpoint
 
 
 # ── lobby ────────────────────────────────────────────────────────────────────
@@ -855,7 +856,7 @@ class LobbyDialog(QDialog):
     def __init__(self, name: str = "", room: str = "", avatar: Optional[str] = None,
                  signaling: str = "ws://127.0.0.1:8765/ws", camera: int = 0,
                  examples_dir: Optional[str] = None, capture_dir: Optional[str] = None,
-                 preview_self: bool = True):
+                 preview_self: bool = True, translate_server: str = ""):
         super().__init__()
         self.setWindowTitle("Neural Conference — Lobby")
         self.camera_index = camera
@@ -882,7 +883,7 @@ class LobbyDialog(QDialog):
         cards = QHBoxLayout()
         cards.setSpacing(24)
         cards.addWidget(self._build_reference_card(examples_dir, preview_self), 1)
-        cards.addWidget(self._build_room_card(name, signaling), 1)
+        cards.addWidget(self._build_room_card(name, signaling, translate_server), 1)
         outer.addLayout(cards, 1)
         # Only once the button sits inside the dialog does setDefault register it
         # as the button Enter presses.
@@ -979,7 +980,8 @@ class LobbyDialog(QDialog):
         lay.addWidget(note)
         return card
 
-    def _build_room_card(self, name: str, signaling: str) -> QFrame:
+    def _build_room_card(self, name: str, signaling: str,
+                         translate_server: str) -> QFrame:
         card, lay = self._card()
         lay.addWidget(_label("Your name", "field"))
         self.name_edit = QLineEdit(name)
@@ -1045,6 +1047,12 @@ class LobbyDialog(QDialog):
         self.server_edit.setMaxLength(200)
         lay.addWidget(self.server_edit)
         lay.addSpacing(6)
+        lay.addWidget(_label("Translation server (voice)", "field"))
+        self.translate_edit = QLineEdit(translate_server)
+        self.translate_edit.setMaxLength(200)
+        self.translate_edit.setPlaceholderText("ws://host:8770/v1/conf")
+        lay.addWidget(self.translate_edit)
+        lay.addSpacing(6)
         self.note = _label("", "muted")
         self.note.setWordWrap(True)
         self.note.setMinimumHeight(20)
@@ -1057,6 +1065,7 @@ class LobbyDialog(QDialog):
         self.name_edit.textChanged.connect(self._refresh_state)
         self.room_edit.textChanged.connect(self._room_edited)
         self.server_edit.textChanged.connect(self._server_edited)
+        self.translate_edit.textChanged.connect(self._refresh_state)
         return card
 
     # ── state ────────────────────────────────────────────────────────────────
@@ -1115,6 +1124,8 @@ class LobbyDialog(QDialog):
             return "Enter a room code." if self.mode == "join" else "Pick a room code."
         if not self.server_edit.text().strip().startswith(("ws://", "wss://")):
             return "Signaling server must start with ws:// or wss://"
+        if not self.translate_edit.text().strip().startswith(("ws://", "wss://")):
+            return "Translation server must start with ws:// or wss://"
         return ""
 
     def room_note(self) -> str:
@@ -1146,7 +1157,8 @@ class LobbyDialog(QDialog):
             avatar=self.avatar_path,
             signaling=self.server_edit.text().strip(),
             created=self.mode == "create",
-            preview_self=self.preview_check.isChecked())
+            preview_self=self.preview_check.isChecked(),
+            translate_server=self.translate_edit.text().strip())
         self.accept()
 
     # ── reference image ─────────────────────────────────────────────────────

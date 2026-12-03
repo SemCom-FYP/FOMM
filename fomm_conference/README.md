@@ -66,7 +66,8 @@ source and driving.
 ## Audio and translation
 
 Unchanged: Opus (24 kHz, 20 ms) goes to the translation server
-(`--translate-server`, default `ws://192.248.10.47:8770/v1/conf`), which forwards
+(`--translate-server`, or the "Translation server" field in the lobby, which is
+remembered; default `ws://192.248.10.47:8770/v1/conf`), which forwards
 it untouched or translates it per listener (**T**, `--translate`, `--speaks`).
 Every voice packet carries the sender's capture timestamp, the same clock as the
 motion packets, so video renders against the voice you hear. See

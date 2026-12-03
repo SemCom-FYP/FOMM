@@ -849,9 +849,10 @@ def parse_args(argv=None):
 
     g = p.add_argument_group("audio (Opus through the translation server)")
     g.add_argument("--no-audio", action="store_true")
-    g.add_argument("--translate-server", default=DEFAULT_SERVER, metavar="URL",
+    g.add_argument("--translate-server", default=None, metavar="URL",
                    help="Translation server's conference endpoint; all voice goes "
-                        "through it, translated or passed on untouched")
+                        "through it, translated or passed on untouched "
+                        f"(default: {DEFAULT_SERVER}, or your last lobby choice)")
     g.add_argument("--translate-token", default=os.environ.get("TRANSLATION_TOKEN"),
                    help="Shared secret the server requires (or set TRANSLATION_TOKEN)")
     g.add_argument("--opus-kbps", type=float, default=24.0,
@@ -904,6 +905,8 @@ def main(argv=None):
             signaling=args.signaling or prefs.get("signaling") or DEFAULT_SIGNALING,
             camera=args.camera,
             examples_dir=EXAMPLES_DIR,
+            translate_server=(args.translate_server or prefs.get("translate_server")
+                              or DEFAULT_SERVER),
             preview_self=(args.preview_self if args.preview_self is not None
                           else prefs.get("preview_self", True)))
         if result is None:
@@ -912,15 +915,18 @@ def main(argv=None):
         args.name, args.room = result.name, result.room
         args.avatar, args.signaling = result.avatar, result.signaling
         args.preview_self = result.preview_self
+        args.translate_server = result.translate_server
         ui.save_prefs(name=result.name, avatar=result.avatar,
                       signaling=result.signaling, room=result.room,
-                      preview_self=result.preview_self)
+                      preview_self=result.preview_self,
+                      translate_server=result.translate_server)
         print(f"{'Creating' if result.created else 'Joining'} room '{args.room}' "
               f"as {args.name}")
 
     args.name = args.name or _default_name()
     args.room = args.room or "demo"
     args.signaling = args.signaling or DEFAULT_SIGNALING
+    args.translate_server = args.translate_server or DEFAULT_SERVER
     if args.preview_self is None:
         args.preview_self = True
     if not os.path.exists(args.avatar):
