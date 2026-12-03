@@ -14,8 +14,8 @@ keeps the sender's own stamp, and a translated packet is stamped with when its
 source speech began plus the offset into the translation. The receiver feeds it
 to AVSync exactly as before, so video renders against the audible voice.
 
-Transport: the WebSocket to the server always carries control (join, language
-changes, WebRTC signaling). Audio starts on it too, then moves to an unreliable
+Transport: the WebSocket to the server always carries control (join, WebRTC
+signaling). Audio starts on it too, then moves to an unreliable
 WebRTC datachannel to the server (UDP: a late packet is dropped rather than
 stalling everything behind it, as TCP would). If the channel can't be set up —
 server without aiortc, UDP blocked — audio simply stays on the WebSocket.
@@ -54,14 +54,18 @@ RTC_CHANNEL_ID = 1                          # pre-negotiated "voice" channel, bo
 RTC_PACKET_LIFETIME_MS = 300
 RTC_BACKPRESSURE_BYTES = 32 * 1024
 
-# Names for the T key and the HUD. The server can speak 36 languages; these are
-# the common ones, and any other code can still be passed with --translate.
+# The 36 languages the translation server can speak (SPEECH_OUTPUT_LANGS in
+# translation_server/src/engine.py), for the lobby's language lists.
 LANG_NAMES = {
-    "en": "English", "es": "Spanish", "fr": "French", "de": "German",
-    "it": "Italian", "pt": "Portuguese", "nl": "Dutch", "ru": "Russian",
-    "zh": "Chinese", "ja": "Japanese", "ko": "Korean", "ar": "Arabic",
-    "hi": "Hindi", "tr": "Turkish", "pl": "Polish", "uk": "Ukrainian",
-    "sv": "Swedish", "vi": "Vietnamese", "id": "Indonesian", "th": "Thai",
+    "ar": "Arabic", "bn": "Bengali", "ca": "Catalan", "zh": "Chinese",
+    "cs": "Czech", "da": "Danish", "nl": "Dutch", "en": "English",
+    "et": "Estonian", "fi": "Finnish", "fr": "French", "de": "German",
+    "hi": "Hindi", "id": "Indonesian", "it": "Italian", "ja": "Japanese",
+    "ko": "Korean", "mt": "Maltese", "fa": "Persian", "pl": "Polish",
+    "pt": "Portuguese", "ro": "Romanian", "ru": "Russian", "sk": "Slovak",
+    "es": "Spanish", "sw": "Swahili", "sv": "Swedish", "tl": "Tagalog",
+    "te": "Telugu", "th": "Thai", "tr": "Turkish", "uk": "Ukrainian",
+    "ur": "Urdu", "uz": "Uzbek", "vi": "Vietnamese", "cy": "Welsh",
 }
 
 
@@ -274,31 +278,19 @@ class AudioRelay:
     async def _send_loop(self, ws):
         while True:
             item = await self._q.get()
-            if isinstance(item, str):
-                await ws.send_str(item)
-            else:
-                dc = self._dc
-                if dc is not None and dc.readyState == "open":
-                    if dc.bufferedAmount > RTC_BACKPRESSURE_BYTES:
-                        continue                        # congested: drop, stay live
-                    try:
-                        dc.send(item)
-                    except Exception:
-                        self._dc = None
-                        await ws.send_bytes(item)
-                else:
+            dc = self._dc
+            if dc is not None and dc.readyState == "open":
+                if dc.bufferedAmount > RTC_BACKPRESSURE_BYTES:
+                    continue                            # congested: drop, stay live
+                try:
+                    dc.send(item)
+                except Exception:
+                    self._dc = None
                     await ws.send_bytes(item)
-                if self.on_tx is not None:
-                    self.on_tx(len(item))
-
-    # ── what to hear ─────────────────────────────────────────────────────────
-
-    def set_hear(self, lang: Optional[str]):
-        """Hear everyone in `lang`, or untouched originals with None. Thread-safe."""
-        self.hear = lang or None
-        if self.loop is not None:
-            msg = json.dumps({"type": "configure", "hear": self.hear})
-            self.loop.call_soon_threadsafe(self._put, msg)
+            else:
+                await ws.send_bytes(item)
+            if self.on_tx is not None:
+                self.on_tx(len(item))
 
     # ── mic -> server (mic thread) ───────────────────────────────────────────
 

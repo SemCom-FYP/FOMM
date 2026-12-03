@@ -19,8 +19,8 @@ up on that peer's audio playhead — see AVSync and MotionJitterBuffer.
 
 Audio goes through the translation server as Opus, not over the datachannels —
 see audio_relay.py. The server forwards a voice untouched, or translates it
-first when this listener asked for another language (T in the call, or
---translate es). Every voice packet keeps the sender's capture timestamp, so a
+first when this listener asked for another language (chosen in the lobby, or
+--hear es, for the whole call). Every voice packet keeps the sender's capture timestamp, so a
 speaker's video is still rendered against the voice you actually hear, original
 or translated.
 """
@@ -168,12 +168,13 @@ class ConferenceApp:
         self.relay: Optional[AudioRelay] = None
         self.speaker: Optional[SpeakerMixer] = None
         self.mic: Optional[MicReader] = None
-        self.translate_to: Optional[str] = args.translate      # language heard now
         if not args.no_audio:
             print(f"  audio: Opus {args.opus_kbps:g} kbps via {args.translate_server}")
+            print(f"  language: you speak {lang_name(args.speaks)}, you hear "
+                  f"{lang_name(args.hear) if args.hear else 'original voices'}")
             self.relay = AudioRelay(
                 args.translate_server, args.room, args.name, speaks=args.speaks,
-                hear=self.translate_to, token=args.translate_token,
+                hear=args.hear or None, token=args.translate_token,
                 bitrate_kbps=args.opus_kbps, transport=args.voice_transport,
                 ice_servers=self.ice_servers, on_voice=self._on_voice,
                 on_tx=self._tx_audio.add, on_rx=self._on_voice_rx,
@@ -285,24 +286,6 @@ class ConferenceApp:
         peer = self.peers.get(peer_id)
         if peer is not None:
             peer.stats_rx.add_audio(nbytes)
-
-    def cycle_translation(self):
-        """T in the call: originals, then each --translate-langs language, then back.
-
-        Nothing is loaded here: the server does the translating, and this only
-        tells it which language this listener wants to hear."""
-        if self.relay is None:
-            self._notices.put("Translation needs audio (started with --no-audio)")
-            return
-        order = [None] + list(self.args.translate_langs)
-        current = self.translate_to if self.translate_to in order else None
-        code = order[(order.index(current) + 1) % len(order)]
-        self.translate_to = code
-        self.relay.set_hear(code)
-        for remote in list(self.remotes.values()):
-            self.speaker.drop(remote.peer_id)       # don't finish the old voice's backlog
-        self._notices.put("Translation off — original voices" if code is None
-                          else f"Translating to {lang_name(code)}")
 
     def cycle_decode_every(self):
         """D in the call: 1 -> 2 -> 3 -> 4 -> back to 1 (full rate)."""
@@ -630,8 +613,6 @@ class ConferenceApp:
                 print("Re-calibrating neutral pose.")
             elif action == "preview":
                 self.set_self_preview(not self.self_preview)
-            elif action == "translate":
-                self.cycle_translation()
             elif action == "decode_every":
                 self.cycle_decode_every()
             elif action == "selfview":
@@ -656,13 +637,6 @@ class ConferenceApp:
         label = "Preparing…" if self._self_building else f"Self preview: {'on' if on else 'off'}"
         toggle = ui.Control("P", label, "preview", "toggle_on" if on else "default")
         controls = [toggle] + ([ui.SELF_VIEW_CONTROL] if on else [])
-        if self.speaker is not None:
-            if self.translate_to:
-                label = f"Translate: {lang_name(self.translate_to)}"
-            else:
-                label = "Translate: off"
-            controls.append(ui.Control("T", label, "translate",
-                                       "toggle_on" if self.translate_to else "default"))
         render_label = ("Render: full rate" if self.decode_every == 1
                        else f"Render: 1/{self.decode_every} rate")
         controls.append(ui.Control("D", render_label, "decode_every",
@@ -723,8 +697,8 @@ class ConferenceApp:
             subtitle = (f"video {v_kbps:.1f} kbps   audio {a_kbps:.1f} kbps   "
                         f"render {remote.render_ms:.0f} ms   lost {remote.lost}   "
                         f"a/v sync {sync}")
-            if remote.voice_translated and self.translate_to:
-                subtitle += f"   → {self.translate_to}"
+            if remote.voice_translated:
+                subtitle += f"   → {self.args.hear}"
         else:
             subtitle = ""
         return ui.Tile(title=remote.name, image=image, subtitle=subtitle,
@@ -788,6 +762,12 @@ def _swallow(fn, *a):
 
 def _default_name() -> str:
     return os.environ.get("USERNAME") or os.environ.get("USER") or "guest"
+
+
+def _lang_code(value: str) -> str:
+    """A language code from the command line; "" means original voices."""
+    code = value.strip().lower()
+    return "" if code in ("original", "off", "none") else code
 
 
 def parse_args(argv=None):
@@ -861,27 +841,24 @@ def parse_args(argv=None):
                    help="How voice reaches the server: `rtc` = WebRTC datachannel over "
                         "UDP (falls back to the WebSocket if it can't connect), "
                         "`ws` = WebSocket only")
-    g.add_argument("--speaks", default="en", metavar="LANG",
-                   help="Language you speak. Anyone who wants to hear it in that "
-                        "same language gets your voice untouched instead of "
-                        "translated")
     g.add_argument("--input-device", type=int, default=None)
     g.add_argument("--output-device", type=int, default=None)
     g.add_argument("--list-devices", action="store_true")
 
     g = p.add_argument_group("translation (done by the server, per listener)")
-    g.add_argument("--translate", metavar="LANG", default=None,
-                   help="Start the call hearing everyone in this language "
-                        "(en, es, fr, de, it, ... any language the server speaks)")
-    g.add_argument("--translate-langs", nargs="+", metavar="LANG",
-                   default=["en", "es", "fr"],
-                   help="Languages the T key cycles through, after off")
+    g.add_argument("--speaks", default=None, metavar="LANG", type=_lang_code,
+                   help="Language you speak. Anyone who wants to hear it in that "
+                        "same language gets your voice untouched instead of "
+                        "translated (default: en, or your last lobby choice)")
+    g.add_argument("--hear", "--translate", default=None, metavar="LANG",
+                   type=_lang_code,
+                   help="Language to hear everyone in, for the whole call (en, es, "
+                        "fr, ... any language the server speaks), or `original` for "
+                        "untranslated voices (default: original, or your last "
+                        "lobby choice)")
 
     p.add_argument("--verbose", action="store_true")
-    args = p.parse_args(argv)
-    if args.translate and args.translate not in args.translate_langs:
-        args.translate_langs.insert(0, args.translate)
-    return args
+    return p.parse_args(argv)
 
 
 def main(argv=None):
@@ -907,6 +884,9 @@ def main(argv=None):
             examples_dir=EXAMPLES_DIR,
             translate_server=(args.translate_server or prefs.get("translate_server")
                               or DEFAULT_SERVER),
+            speaks=args.speaks or prefs.get("speaks") or "en",
+            # "" is a real choice (original voices), so only None falls through.
+            hear=args.hear if args.hear is not None else prefs.get("hear", ""),
             preview_self=(args.preview_self if args.preview_self is not None
                           else prefs.get("preview_self", True)))
         if result is None:
@@ -916,10 +896,12 @@ def main(argv=None):
         args.avatar, args.signaling = result.avatar, result.signaling
         args.preview_self = result.preview_self
         args.translate_server = result.translate_server
+        args.speaks, args.hear = result.speaks, result.hear
         ui.save_prefs(name=result.name, avatar=result.avatar,
                       signaling=result.signaling, room=result.room,
                       preview_self=result.preview_self,
-                      translate_server=result.translate_server)
+                      translate_server=result.translate_server,
+                      speaks=result.speaks, hear=result.hear)
         print(f"{'Creating' if result.created else 'Joining'} room '{args.room}' "
               f"as {args.name}")
 
@@ -927,6 +909,8 @@ def main(argv=None):
     args.room = args.room or "demo"
     args.signaling = args.signaling or DEFAULT_SIGNALING
     args.translate_server = args.translate_server or DEFAULT_SERVER
+    args.speaks = args.speaks or "en"
+    args.hear = args.hear or ""
     if args.preview_self is None:
         args.preview_self = True
     if not os.path.exists(args.avatar):

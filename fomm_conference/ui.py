@@ -37,10 +37,12 @@ from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QImage, QKeySeque
                            QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
                            QRegularExpressionValidator, QShortcut)
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog,
-                               QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
+
+from .audio_relay import LANG_NAMES
 
 # ── palette ──────────────────────────────────────────────────────────────────
 
@@ -88,6 +90,11 @@ QPushButton[kind="toggle_on"] {{ background: #2f5a3a; border: 1px solid #3f7a4c;
 QPushButton[kind="toggle_on"]:hover {{ background: #386b45; }}
 QPushButton[kind="ghost"] {{ background: transparent; padding: 4px 12px; font-size: 12px; }}
 QPushButton[kind="ghost"]:hover {{ background: {SURFACE_HI}; }}
+QComboBox {{ background: {SURFACE_HI}; border: 1px solid {BORDER}; border-radius: 10px;
+             padding: 7px 12px; font-size: 15px; }}
+QComboBox:focus {{ border: 2px solid {ACCENT}; padding: 6px 11px; }}
+QComboBox QAbstractItemView {{ background: {SURFACE_HI}; border: 1px solid {BORDER};
+                               selection-background-color: {ACCENT}; }}
 QFrame#segment {{ background: {BG}; border-radius: 12px; }}
 QPushButton[kind="segment"] {{ background: transparent; border: none; color: {MUTED};
                                border-radius: 9px; padding: 8px; }}
@@ -759,6 +766,8 @@ class LobbyResult:
     created: bool                        # True: "create room", False: "join room"
     preview_self: bool = True            # render your own avatar during the call
     translate_server: str = ""           # voice/translation server endpoint
+    speaks: str = "en"                   # language you speak
+    hear: str = ""                       # language you hear; "" = original voices
 
 
 # ── lobby ────────────────────────────────────────────────────────────────────
@@ -856,7 +865,8 @@ class LobbyDialog(QDialog):
     def __init__(self, name: str = "", room: str = "", avatar: Optional[str] = None,
                  signaling: str = "ws://127.0.0.1:8765/ws", camera: int = 0,
                  examples_dir: Optional[str] = None, capture_dir: Optional[str] = None,
-                 preview_self: bool = True, translate_server: str = ""):
+                 preview_self: bool = True, translate_server: str = "",
+                 speaks: str = "en", hear: str = ""):
         super().__init__()
         self.setWindowTitle("Neural Conference — Lobby")
         self.camera_index = camera
@@ -883,7 +893,8 @@ class LobbyDialog(QDialog):
         cards = QHBoxLayout()
         cards.setSpacing(24)
         cards.addWidget(self._build_reference_card(examples_dir, preview_self), 1)
-        cards.addWidget(self._build_room_card(name, signaling, translate_server), 1)
+        cards.addWidget(self._build_room_card(name, signaling, translate_server,
+                                              speaks, hear), 1)
         outer.addLayout(cards, 1)
         # Only once the button sits inside the dialog does setDefault register it
         # as the button Enter presses.
@@ -980,15 +991,30 @@ class LobbyDialog(QDialog):
         lay.addWidget(note)
         return card
 
-    def _build_room_card(self, name: str, signaling: str,
-                         translate_server: str) -> QFrame:
+    def _build_room_card(self, name: str, signaling: str, translate_server: str,
+                         speaks: str, hear: str) -> QFrame:
         card, lay = self._card()
         lay.addWidget(_label("Your name", "field"))
         self.name_edit = QLineEdit(name)
         self.name_edit.setPlaceholderText("e.g. Alice")
         self.name_edit.setMaxLength(32)
         lay.addWidget(self.name_edit)
-        lay.addSpacing(14)
+        lay.addSpacing(6)
+
+        languages = sorted(LANG_NAMES.items(), key=lambda kv: kv[1])
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(12)
+        self.speaks_box = _language_box(languages, speaks)
+        self.hear_box = _language_box([("", "Original voices")] + languages, hear)
+        for title, box in (("I speak", self.speaks_box),
+                           ("I want to hear", self.hear_box)):
+            column = QVBoxLayout()
+            column.setSpacing(6)
+            column.addWidget(_label(title, "field"))
+            column.addWidget(box)
+            lang_row.addLayout(column, 1)
+        lay.addLayout(lang_row)
+        lay.addSpacing(8)
 
         seg = QFrame()
         seg.setObjectName("segment")
@@ -1158,7 +1184,9 @@ class LobbyDialog(QDialog):
             signaling=self.server_edit.text().strip(),
             created=self.mode == "create",
             preview_self=self.preview_check.isChecked(),
-            translate_server=self.translate_edit.text().strip())
+            translate_server=self.translate_edit.text().strip(),
+            speaks=self.speaks_box.currentData(),
+            hear=self.hear_box.currentData())
         self.accept()
 
     # ── reference image ─────────────────────────────────────────────────────
@@ -1303,7 +1331,7 @@ class LobbyDialog(QDialog):
         self._populate_rooms()
         self._refresh_state()
 
-    MAX_ROOM_ROWS = 3
+    MAX_ROOM_ROWS = 2
 
     def _populate_rooms(self):
         live = sorted(self.rooms.items(), key=lambda kv: -len(kv[1]))
@@ -1351,6 +1379,19 @@ class LobbyDialog(QDialog):
         self._stop_camera()
         self._fetch_timer.stop()
         super().done(code)
+
+
+def _language_box(items: list, selected: str) -> QComboBox:
+    """A drop-down of (code, name) pairs with `selected` chosen. A code that is
+    not listed (typed on the command line) is added rather than silently lost."""
+    box = QComboBox()
+    for code, name in items:
+        box.addItem(name, code)
+    if box.findData(selected) < 0:
+        box.addItem(selected, selected)
+    box.setCurrentIndex(box.findData(selected))
+    box.setMaxVisibleItems(12)
+    return box
 
 
 def _rounded_thumb(pix: QPixmap, size: int) -> QPixmap:

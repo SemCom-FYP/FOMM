@@ -26,7 +26,7 @@ python -m fomm_conference.signaling
 
 # each participant
 python -m fomm_conference.client --room demo --name Alice --avatar face.jpg \
-    --signaling ws://<signaling-host>:8765/ws --speaks es
+    --signaling ws://<signaling-host>:8765/ws --speaks es --hear en
 ```
 
 With no `--avatar` the lobby opens. The checkpoint defaults to
@@ -68,7 +68,9 @@ source and driving.
 Unchanged: Opus (24 kHz, 20 ms) goes to the translation server
 (`--translate-server`, or the "Translation server" field in the lobby, which is
 remembered; default `ws://192.248.10.47:8770/v1/conf`), which forwards
-it untouched or translates it per listener (**T**, `--translate`, `--speaks`).
+it untouched or translates it per listener. Choose "I speak" and "I want to
+hear" in the lobby (or pass `--speaks` and `--hear`); both are fixed for the
+call. "Original voices" (`--hear original`, the default) turns translation off.
 Every voice packet carries the sender's capture timestamp, the same clock as the
 motion packets, so video renders against the voice you hear. See
 `audio_relay.py` and `translation_server/src/conference.py`.
