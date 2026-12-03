@@ -11,7 +11,7 @@ same call).
 | Sender runs | motion extractor (pose + 21 expression keypoints) | keypoint detector (10 keypoints + Jacobians) |
 | Motion packet | 150 B (70 values) | **130 B** (10 × (2 position + 4 Jacobian)) |
 | Receiver renders | warp + decode to 512×512 | occlusion-aware generator to **256×256** |
-| Face finding | InsightFace + landmarks | OpenCV Haar cascade, smoothed box |
+| Face finding | InsightFace + landmarks | InsightFace + landmarks (Haar cascade fallback) |
 | Everything else | signaling, WebRTC datachannels, portrait sent once, A/V sync, Opus audio through the translation server | **identical** |
 
 ## Run
@@ -41,9 +41,11 @@ python -m fomm_conference.selftest              # --skip codec to skip the model
 
 ## How the video works
 
-Sender, per frame: Haar-detect the face (every `--det-interval` frames, smoothed
-box between), crop to a square, resize to 256×256, run FOMM's keypoint detector,
-send the 10 keypoint positions and their 2×2 Jacobians as a 130-byte packet.
+Sender, per frame: find the face with InsightFace (full detection every
+`--det-interval` frames, its 106-point landmark model following the face in
+between; the `buffalo_l` weights download to `~/.insightface` on first run, and a
+Haar cascade takes over with a warning if `insightface` isn't installed), crop to
+a square, resize to 256×256, run FOMM's keypoint detector, send the 10 keypoint positions and their 2×2 Jacobians as a 130-byte packet.
 
 Receiver, once per peer: crop the received portrait to 256×256 and compute its
 keypoints. Per packet, FOMM's *relative* motion rule:

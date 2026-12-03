@@ -19,10 +19,13 @@ stream or by any packet carrying FLAG_CALIBRATE, and `scale` adapts the motion
 to the portrait's face size (the ratio of the two keypoint convex hulls). Sender
 and receiver therefore agree on nothing beyond the packets themselves.
 
-FOMM ships no face detector, so a Haar cascade (bundled with OpenCV) finds and
-smooths the crop box, as in webcam_inference.py.
+FOMM ships no face detector, so the crop box comes from InsightFace (detection
+plus 106-point landmark tracking between detections) when the `insightface`
+package is installed. Without it, a Haar cascade (bundled with OpenCV) is the
+fallback.
 """
 
+import logging
 import os
 import sys
 import threading
@@ -40,6 +43,8 @@ if FOMM_ROOT not in sys.path:
 
 from modules.generator import OcclusionAwareGenerator       # noqa: E402
 from modules.keypoint_detector import KPDetector             # noqa: E402
+
+log = logging.getLogger("fomm_codec")
 
 RENDER_SIZE = 256
 DEFAULT_CONFIG = os.path.join(FOMM_ROOT, "config", "vox-256.yaml")
@@ -77,6 +82,7 @@ class FommEngine:
             config = yaml.full_load(f)
         params = config["model_params"]
 
+        self.force_cpu = force_cpu
         self.device = torch.device(
             "cpu" if force_cpu or not torch.cuda.is_available() else "cuda")
         torch.backends.cudnn.benchmark = True       # every tensor shape here is fixed
@@ -92,6 +98,8 @@ class FommEngine:
         self.generator.to(self.device).eval()
         self.kp_detector.to(self.device).eval()
         self.lock = threading.RLock()
+        # Loaded here so --cpu reaches it before load_avatar_rgb needs it.
+        get_face_analysis(force_cpu=force_cpu)
 
     def to_tensor(self, rgb_uint8: np.ndarray) -> torch.Tensor:
         """uint8 HxWx3 RGB -> float32 1x3xHxW in [0, 1], FOMM's training input."""
@@ -108,39 +116,28 @@ def _load_checkpoint(path: str):
 
 # ── face finding ─────────────────────────────────────────────────────────────
 
-class FaceCropper:
-    """Haar-cascade face box, smoothed, expanded to a square with a margin."""
+def _square_box(cx: float, cy: float, side: float, shape) -> tuple:
+    """(x0, y0, side) of a square centred on (cx, cy), kept inside the frame."""
+    H, W = shape[:2]
+    side = int(min(side, W, H))
+    return (int(min(max(cx - side / 2, 0), W - side)),
+            int(min(max(cy - side / 2, 0), H - side)), side)
+
+
+class _BoxCropper:
+    """Shared box bookkeeping: smoothing, cropping, reset."""
 
     def __init__(self, margin: float = 0.4, smoothing: float = 0.4):
-        path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        self._detector = cv2.CascadeClassifier(path)
-        if self._detector.empty():
-            raise RuntimeError(f"cannot load the Haar cascade at {path}")
         self.margin = margin
         self.smoothing = smoothing
         self.box: Optional[tuple] = None            # (x0, y0, side)
 
-    def detect(self, frame_bgr: np.ndarray) -> bool:
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        faces = self._detector.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5,
-                                                minSize=(80, 80))
-        if len(faces) == 0:
-            return False
-        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-        box = self._square(x, y, w, h, frame_bgr.shape)
+    def _update(self, box: tuple) -> None:
         if self.box is None:
             self.box = box
         else:
             a = self.smoothing
             self.box = tuple(int(a * n + (1 - a) * o) for n, o in zip(box, self.box))
-        return True
-
-    def _square(self, x, y, w, h, shape):
-        H, W = shape[:2]
-        side = min(int(max(w, h) * (1 + self.margin)), W, H)
-        cx, cy = x + w / 2, y + h / 2
-        return (int(min(max(cx - side / 2, 0), W - side)),
-                int(min(max(cy - side / 2, 0), H - side)), side)
 
     def crop(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
         if self.box is None:
@@ -150,6 +147,133 @@ class FaceCropper:
 
     def reset(self):
         self.box = None
+
+
+class FaceCropper(_BoxCropper):
+    """Haar-cascade face box, smoothed, expanded to a square with a margin.
+    The fallback when InsightFace is not available."""
+
+    def __init__(self, margin: float = 0.4, smoothing: float = 0.4):
+        super().__init__(margin, smoothing)
+        path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        self._detector = cv2.CascadeClassifier(path)
+        if self._detector.empty():
+            raise RuntimeError(f"cannot load the Haar cascade at {path}")
+
+    def detect(self, frame_bgr: np.ndarray) -> bool:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        faces = self._detector.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5,
+                                                minSize=(80, 80))
+        if len(faces) == 0:
+            return False
+        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+        self._update(_square_box(x + w / 2, y + h / 2,
+                                 max(w, h) * (1 + self.margin), frame_bgr.shape))
+        return True
+
+    def track(self, frame_bgr: np.ndarray) -> bool:
+        # Haar has no cheap tracking mode; a detection is already cheap.
+        return self.detect(frame_bgr)
+
+
+# ── InsightFace face tracking ────────────────────────────────────────────────
+
+# The landmark extent (brows to chin, cheek to cheek) is a little tighter than the
+# box a Haar cascade returns, so this keeps `margin` framing the face about as it
+# did before. Avatar and webcam go through the same cropper, so what matters most
+# is that the two match each other.
+LANDMARK_TO_HAAR = 1.15
+
+_if_lock = threading.Lock()
+_if_state: dict = {}            # "app", or "error"
+
+
+def get_face_analysis(force_cpu: bool = False):
+    """InsightFace's detector + 106-point landmark model, loaded once per process
+    (weights are fetched to ~/.insightface on first use). None when `insightface`
+    or `onnxruntime` is not installed or the load fails."""
+    with _if_lock:
+        if not _if_state:
+            try:
+                import onnxruntime
+                from insightface.app import FaceAnalysis
+                use_gpu = (not force_cpu and torch.cuda.is_available()
+                           and "CUDAExecutionProvider" in onnxruntime.get_available_providers())
+                app = FaceAnalysis(
+                    name="buffalo_l", allowed_modules=["detection", "landmark_2d_106"],
+                    providers=["CUDAExecutionProvider" if use_gpu else "CPUExecutionProvider"])
+                app.prepare(ctx_id=0 if use_gpu else -1, det_size=(512, 512), det_thresh=0.1)
+                _if_state["app"] = app
+            except Exception as exc:
+                _if_state["error"] = f"{type(exc).__name__}: {exc}"
+                log.warning("InsightFace face tracking unavailable (%s); falling back "
+                            "to the Haar cascade (pip install insightface onnxruntime)",
+                            _if_state["error"])
+        return _if_state.get("app")
+
+
+class LandmarkCropper(_BoxCropper):
+    """Square crop box from InsightFace: the detector finds the face every
+    `det_interval` frames and the 106-point landmark model follows it frame to
+    frame in between, boxed from the previous frame's landmarks."""
+
+    def __init__(self, app, lock=None, margin: float = 0.4, smoothing: float = 0.4):
+        super().__init__(margin, smoothing)
+        self._app = app
+        self._landmarker = app.models["landmark_2d_106"]
+        self._lock = lock or threading.RLock()
+        self._lmk: Optional[np.ndarray] = None
+
+    def reset(self):
+        super().reset()
+        self._lmk = None
+
+    def _accept(self, lmk: np.ndarray, shape) -> bool:
+        self._lmk = lmk
+        lo, hi = lmk.min(axis=0), lmk.max(axis=0)
+        cx, cy = (lo + hi) / 2
+        side = float((hi - lo).max()) * LANDMARK_TO_HAAR * (1 + self.margin)
+        self._update(_square_box(cx, cy, side, shape))
+        return True
+
+    def detect(self, frame_bgr: np.ndarray) -> bool:
+        try:
+            with self._lock:
+                faces = self._app.get(frame_bgr)
+        except Exception as exc:
+            log.debug("face detection failed: %s", exc)
+            faces = []
+        if not faces:
+            self._lmk = None
+            return False
+        face = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+        return self._accept(np.asarray(face.landmark_2d_106, dtype=np.float32),
+                            frame_bgr.shape)
+
+    def track(self, frame_bgr: np.ndarray) -> bool:
+        if self._lmk is None:
+            return self.detect(frame_bgr)
+        from insightface.app.common import Face
+        lo, hi = self._lmk.min(axis=0), self._lmk.max(axis=0)
+        face = Face(bbox=np.array([lo[0], lo[1], hi[0], hi[1]], dtype=np.float32))
+        try:
+            with self._lock:
+                self._landmarker.get(frame_bgr, face)
+            lmk = np.asarray(face.landmark_2d_106, dtype=np.float32)
+            if not np.isfinite(lmk).all():
+                raise ValueError("non-finite landmarks")
+        except Exception as exc:
+            log.debug("tracking lost: %s", exc)
+            return self.detect(frame_bgr)
+        return self._accept(lmk, frame_bgr.shape)
+
+
+def make_cropper(engine: Optional["FommEngine"] = None, **kw) -> _BoxCropper:
+    """InsightFace face tracking if it loads, else the Haar cascade."""
+    app = get_face_analysis(force_cpu=getattr(engine, "force_cpu", False))
+    if app is None:
+        return FaceCropper(**kw)
+    return LandmarkCropper(app, lock=getattr(engine, "lock", None), **kw)
 
 
 def center_square(img: np.ndarray) -> np.ndarray:
@@ -166,11 +290,11 @@ class MotionEncoder:
 
     MAX_MISSES = 3          # failed detections in a row before we say "no face"
 
-    def __init__(self, engine: FommEngine, det_interval: int = 5, crop_driving: bool = True):
+    def __init__(self, engine: FommEngine, det_interval: int = 30, crop_driving: bool = True):
         self.engine = engine
         self.det_interval = max(1, det_interval)
         self.crop_driving = crop_driving
-        self._cropper = FaceCropper()
+        self._cropper = make_cropper(engine)
         self._since_detect = 0
         self._misses = 0
         self.last_crop_bgr: Optional[np.ndarray] = None
@@ -197,16 +321,20 @@ class MotionEncoder:
     def _crop(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
         if not self.crop_driving:
             return center_square(frame_bgr)
-        if self._cropper.box is None or self._since_detect >= self.det_interval:
-            found = self._cropper.detect(frame_bgr)
+        full = self._cropper.box is None or self._since_detect >= self.det_interval
+        # A full detection every det_interval frames; in between the landmark
+        # model follows the face from the previous frame's landmarks.
+        found = (self._cropper.detect(frame_bgr) if full
+                 else self._cropper.track(frame_bgr))
+        if full:
             self._since_detect = 0
-            if found:
-                self._misses = 0
-            else:
-                self._misses += 1
-                if self._cropper.box is None or self._misses >= self.MAX_MISSES:
-                    self.reset_tracking()
-                    return None
+        if found:
+            self._misses = 0
+        else:
+            self._misses += 1
+            if self._cropper.box is None or self._misses >= self.MAX_MISSES:
+                self.reset_tracking()
+                return None
         self._since_detect += 1
         return self._cropper.crop(frame_bgr)
 
@@ -284,7 +412,7 @@ def load_avatar_rgb(path: str) -> np.ndarray:
     bgr = cv2.imread(path, cv2.IMREAD_COLOR)
     if bgr is None:
         raise ValueError(f"cannot read image: {path}")
-    cropper = FaceCropper(smoothing=1.0)
+    cropper = make_cropper(smoothing=1.0)
     crop = cropper.crop(bgr) if cropper.detect(bgr) else None
     if crop is None:
         crop = center_square(bgr)

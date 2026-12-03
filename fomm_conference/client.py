@@ -821,9 +821,10 @@ def parse_args(argv=None):
     g.add_argument("--width", type=int, default=640)
     g.add_argument("--height", type=int, default=480)
     g.add_argument("--fps", type=int, default=20, help="Motion vectors sent per second")
-    g.add_argument("--det-interval", type=int, default=5,
-                   help="Run the Haar face detector every N frames; the smoothed box is "
-                        "reused between detections")
+    g.add_argument("--det-interval", type=int, default=30,
+                   help="Full InsightFace detection every N frames; landmark tracking "
+                        "between. Without insightface installed, the Haar fallback "
+                        "detects every frame regardless")
     g.add_argument("--no-crop", action="store_true",
                    help="Skip face detection (fastest; needs the face to fill the frame)")
     g.add_argument("--driving-multiplier", type=float, default=1.0)
