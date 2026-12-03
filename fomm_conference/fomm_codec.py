@@ -85,7 +85,10 @@ class FommEngine:
         self.force_cpu = force_cpu
         self.device = torch.device(
             "cpu" if force_cpu or not torch.cuda.is_available() else "cuda")
-        torch.backends.cudnn.benchmark = True       # every tensor shape here is fixed
+        # Off although every shape here is fixed: cuDNN repeats its tuning on each
+        # new thread (~16 s to build a portrait, ~25 s for a first frame, measured)
+        # for no faster rendering afterwards.
+        torch.backends.cudnn.benchmark = False
 
         self.generator = OcclusionAwareGenerator(**params["generator_params"],
                                                  **params["common_params"])
@@ -358,10 +361,19 @@ class AvatarRenderer:
             self.kp_source = engine.kp_detector(self.source)
 
         self._ref: Optional[dict] = None
-        self.last_frame_bgr = np.zeros((RENDER_SIZE, RENDER_SIZE, 3), dtype=np.uint8)
+        self.last_frame_bgr = self.source_bgr_256       # until the first render
 
     def reset_reference(self) -> None:
         self._ref = None
+
+    def inherit_reference(self, previous: "AvatarRenderer") -> None:
+        """Keep the neutral pose `previous` was calibrated to. It describes the
+        person driving, not the portrait, so it survives a change of portrait;
+        only the motion scale is worked out again for the new face."""
+        ref = previous._ref
+        if ref is not None:
+            with self.engine.lock, torch.no_grad():
+                self._set_reference(ref["value"], ref["jacobian"])
 
     def _set_reference(self, value: torch.Tensor, jacobian: torch.Tensor) -> None:
         scale = 1.0
@@ -374,6 +386,7 @@ class AvatarRenderer:
             except Exception:                       # degenerate hull: leave unscaled
                 scale = 1.0
         self._ref = {"value": value.clone(),
+                     "jacobian": jacobian.clone(),
                      "jacobian_inv": torch.inverse(jacobian),
                      "scale": scale}
 

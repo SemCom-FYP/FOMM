@@ -63,6 +63,12 @@ The portrait is cropped around the face the same way as the webcam, because FOMM
 animates a face-sized crop and is sensitive to framing differences between
 source and driving.
 
+## Changing your portrait during a call
+
+Press **I** (or "Change image") and pick a file. It is cropped like the first one,
+sent to everyone in the room, and given to anyone who joins later. Your
+calibration carries over; press **R** if the face looks distorted.
+
 ## Audio and translation
 
 Unchanged: Opus (24 kHz, 20 ms) goes to the translation server

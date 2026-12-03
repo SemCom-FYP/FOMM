@@ -320,6 +320,14 @@ def _label(text: str, role: str = "") -> QLabel:
     return lab
 
 
+def _ask_image_path(parent: QWidget, start_dir: str) -> str:
+    patterns = " ".join(f"*{e}" for e in IMAGE_EXTS)
+    path, _ = QFileDialog.getOpenFileName(
+        parent, "Choose a reference image", start_dir,
+        f"Images ({patterns});;All files (*)")
+    return path
+
+
 def _button(text: str, kind: str = "default") -> QPushButton:
     b = QPushButton(text)
     b.setProperty("kind", kind)
@@ -591,6 +599,11 @@ class CallWindow(QWidget):
 
     def snapshot(self, path: str) -> bool:
         return self.grab().save(path)
+
+    def choose_image(self, start_dir: str) -> str:
+        """Ask for a new reference image; "" if the user cancels. The call keeps
+        running behind the dialog."""
+        return _ask_image_path(self, start_dir)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -1207,10 +1220,7 @@ class LobbyDialog(QDialog):
 
     def _browse(self):
         start = os.path.dirname(self.avatar_path) if self.avatar_path else os.getcwd()
-        patterns = " ".join(f"*{e}" for e in IMAGE_EXTS)
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Choose a reference image", start,
-            f"Images ({patterns});;All files (*)")
+        path = _ask_image_path(self, start)
         if path:
             self._set_avatar(path)
 

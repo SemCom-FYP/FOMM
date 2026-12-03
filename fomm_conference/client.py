@@ -23,6 +23,9 @@ first when this listener asked for another language (chosen in the lobby, or
 --hear es, for the whole call). Every voice packet keeps the sender's capture timestamp, so a
 speaker's video is still rendered against the voice you actually hear, original
 or translated.
+
+Your portrait can be changed during the call (I): the new one is sent to
+everyone in the room over the same reliable channel as the first.
 """
 
 import argparse
@@ -121,7 +124,10 @@ class ConferenceApp:
         self._tx_video = RateMeter()
         self._tx_audio = RateMeter()
         self._extract_ms = 0.0
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()                # guards remote portrait swaps
+        self._avatar_lock = threading.Lock()         # guards your own portrait
+        self._avatar_id = 1                          # blob id of the portrait being sent
+        self._avatar_changing = False
         self.decode_every = (args.decode_every
                              if args.decode_every in DECODE_EVERY_LEVELS else 1)
         self._self_due_count = 0
@@ -135,7 +141,7 @@ class ConferenceApp:
 
         self.avatar_rgb = load_avatar_rgb(args.avatar)
         self.avatar_jpeg = encode_avatar_jpeg(self.avatar_rgb, quality=args.avatar_quality)
-        print(f"  avatar: {args.avatar}  ({len(self.avatar_jpeg) / 1024:.0f} KiB on the wire, sent once)")
+        print(f"  avatar: {args.avatar}  ({len(self.avatar_jpeg) / 1024:.0f} KiB on the wire)")
 
         self.encoder = MotionEncoder(self.engine, det_interval=args.det_interval,
                                      crop_driving=not args.no_crop)
@@ -374,8 +380,9 @@ class ConferenceApp:
     def _build_self_renderer(self) -> bool:
         """Pay the one-time F/W setup for your own portrait (~2 s on a GPU)."""
         try:
-            self.self_renderer = AvatarRenderer(self.engine, self.avatar_rgb,
-                                                self.args.driving_multiplier)
+            with self._avatar_lock:         # not while the portrait is being changed
+                self.self_renderer = AvatarRenderer(self.engine, self.avatar_rgb,
+                                                    self.args.driving_multiplier)
         except Exception as exc:
             self._notices.put(f"Can't preview your avatar: {exc}")
             log.warning("self preview unavailable: %s", exc)
@@ -403,6 +410,54 @@ class ConferenceApp:
                     self._notices.put("Self preview on")
             threading.Thread(target=build, daemon=True).start()
 
+    # ── changing your portrait ───────────────────────────────────────────────
+
+    def change_avatar(self, path: str):
+        """Switch to another portrait mid-call. Returns at once; the work runs
+        on its own thread and reports back through a toast."""
+        if self._avatar_changing:
+            self._notices.put("Still preparing the previous image…")
+            return
+        self._avatar_changing = True
+        self._notices.put("Preparing your new image…")
+        threading.Thread(target=self._change_avatar, args=(path,), daemon=True).start()
+
+    def _change_avatar(self, path: str):
+        try:
+            with self._avatar_lock:
+                with self.engine.lock:      # the face finder is shared with capture
+                    rgb = load_avatar_rgb(path)
+                jpeg = encode_avatar_jpeg(rgb, quality=self.args.avatar_quality)
+                previous = self.self_renderer
+                if previous is not None:
+                    renderer = AvatarRenderer(self.engine, rgb,
+                                              self.args.driving_multiplier)
+                    renderer.inherit_reference(previous)
+                    self.self_renderer = renderer
+                self.avatar_rgb, self.args.avatar = rgb, path
+                # Peers belong to the event loop, so the hand-over happens there.
+                if self.loop is not None:
+                    self.loop.call_soon_threadsafe(self._publish_avatar, jpeg)
+                else:
+                    self.avatar_jpeg = jpeg
+        except Exception as exc:
+            log.warning("could not change the avatar to %s: %s", path, exc)
+            self._notices.put(f"Couldn't change the image: {exc}")
+        else:
+            ui.save_prefs(avatar=path)      # the lobby offers it next time
+            print(f"  avatar: {path}  ({len(jpeg) / 1024:.0f} KiB on the wire)")
+            self._notices.put("Image changed")
+        finally:
+            self._avatar_changing = False
+
+    def _publish_avatar(self, jpeg: bytes):
+        """Event-loop thread: make `jpeg` the portrait and send it to the room.
+        Anyone whose channels are not open yet gets it from `_greet`."""
+        self.avatar_jpeg = jpeg
+        self._avatar_id = (self._avatar_id + 1) & 0xFF
+        for peer in list(self.peers.values()):
+            _swallow(peer.send_avatar, self._avatar_id, jpeg)
+
     def _build_renderer(self, remote: RemoteState, jpeg: bytes):
         """Off-loop: decode the peer's portrait and pay the one-time F/W setup."""
         try:
@@ -412,8 +467,14 @@ class ConferenceApp:
             remote.status = f"avatar failed: {exc}"
             log.warning("[%s] %s", remote.name, remote.status)
             return
-        remote.renderer = renderer
-        remote.status = ""
+        previous = remote.renderer
+        if previous is not None:            # they changed their portrait mid-call
+            renderer.inherit_reference(previous)
+        with self._lock:
+            if remote.avatar_jpeg is not jpeg:
+                return                      # an even newer portrait has arrived
+            remote.renderer = renderer
+            remote.status = ""
         log.info("[%s] avatar ready", remote.name)
 
     # ── peer lifecycle ───────────────────────────────────────────────────────
@@ -437,7 +498,8 @@ class ConferenceApp:
             r = self.remotes.get(pid)
             if r is None:
                 return
-            r.avatar_jpeg = data
+            with self._lock:
+                r.avatar_jpeg = data
             r.status = "building avatar…"
             threading.Thread(target=self._build_renderer, args=(r, data),
                              daemon=True).start()
@@ -478,9 +540,10 @@ class ConferenceApp:
     def _greet(self, peer_id: str, attempt: int = 0):
         """Send our name and portrait, once the channels can actually carry them.
 
-        The avatar goes out exactly once per peer, so a send that lands before
-        the channel opens is not a dropped frame — it is a participant who stays
-        a grey tile for the rest of the call. Hence the retry.
+        The avatar goes out only here and when you change it, so a send that
+        lands before the channel opens is not a dropped frame — it is a
+        participant who stays a grey tile for the rest of the call. Hence the
+        retry.
         """
         peer = self.peers.get(peer_id)
         if peer is None or peer.closed:
@@ -498,7 +561,7 @@ class ConferenceApp:
         peer.send_ctrl({"type": "hello", "name": self.args.name,
                         "client": "fomm-neural-conf",
                         "audio": "opus-relay"})
-        peer.send_avatar(1, self.avatar_jpeg)
+        peer.send_avatar(self._avatar_id, self.avatar_jpeg)
         log.info("[%s] sent hello + avatar (%.0f KiB)",
                  peer.name, len(self.avatar_jpeg) / 1024)
 
@@ -611,6 +674,10 @@ class ConferenceApp:
                     self.self_renderer.reset_reference()
                 win.toast("Re-calibrating neutral pose")
                 print("Re-calibrating neutral pose.")
+            elif action == "change_image":
+                path = win.choose_image(os.path.dirname(os.path.abspath(self.args.avatar)))
+                if path and self.running:
+                    self.change_avatar(path)
             elif action == "preview":
                 self.set_self_preview(not self.self_preview)
             elif action == "decode_every":
@@ -641,6 +708,9 @@ class ConferenceApp:
                        else f"Render: 1/{self.decode_every} rate")
         controls.append(ui.Control("D", render_label, "decode_every",
                                    "toggle_on" if self.decode_every > 1 else "default"))
+        controls.append(ui.Control(
+            "I", "Changing image…" if self._avatar_changing else "Change image",
+            "change_image"))
         return controls + ui.CALL_CONTROLS
 
     def _self_tile(self) -> ui.Tile:
@@ -649,7 +719,7 @@ class ConferenceApp:
         renderer = self.self_renderer if self.self_preview else None
         generated = None
         if renderer is not None:
-            generated = renderer.last_frame_bgr if self._self_frames else renderer.source_bgr_256
+            generated = renderer.last_frame_bgr
 
         # Derived from the same meter as the bitrate, so the two always agree —
         # frames dropped for a missing face show up in both.
@@ -687,8 +757,6 @@ class ConferenceApp:
     def _remote_tile(self, remote: RemoteState) -> ui.Tile:
         peer = self.peers.get(remote.peer_id)
         image = remote.renderer.last_frame_bgr if remote.renderer is not None else None
-        if remote.renderer is not None and remote.frames_rendered == 0:
-            image = remote.renderer.source_bgr_256
 
         if peer is not None:
             v_kbps, a_kbps = peer.stats_rx.kbps()
