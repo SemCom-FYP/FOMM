@@ -10,6 +10,7 @@ Stage 1  wire format: motion packet round-trip and its quantisation error
 Stage 2  A/V sync: motion queues until the audio playhead reaches it
 Stage 3  Opus voice codec round-trip
 Stage 4  FOMM codec: keypoints -> pack -> unpack -> render, needs a checkpoint
+Stage 5  keypoint smoothing: the receiver's One-Euro filter
 """
 
 import argparse
@@ -153,13 +154,61 @@ def stage_codec(source: str, checkpoint, cpu: bool):
           np.abs(frame2.astype(np.int16) - frame.astype(np.int16)).mean() > 0.3)
 
 
+def stage_smooth():
+    print("\nStage 5: keypoint smoothing (One-Euro)")
+    from .fomm_codec import KeypointSmoother
+    rng = np.random.default_rng(1)
+    base_v = rng.uniform(-0.5, 0.5, (P.N_KP, 2)).astype(np.float32)
+    base_j = (np.eye(2) + rng.normal(0, 0.2, (P.N_KP, 2, 2))).astype(np.float32)
+    noise = 0.005                                   # detector-like tremble
+
+    # A still face with jitter: the output should shake far less than the input.
+    sm = KeypointSmoother()
+    raw, out = [], []
+    for i in range(100):                            # 5 s at 20 fps
+        v = base_v + rng.normal(0, noise, base_v.shape).astype(np.float32)
+        j = base_j + rng.normal(0, noise, base_j.shape).astype(np.float32)
+        fv, _ = sm(i * 50, v, j)
+        if i >= 20:
+            raw.append(v)
+            out.append(fv)
+    ratio = float(np.std(np.diff(out, axis=0)) / np.std(np.diff(raw, axis=0)))
+    check("still-face jitter reduced", ratio < 0.5, f"frame-to-frame shake x{ratio:.2f}")
+
+    # A real move (0.2 units in 100 ms, like a mouth opening) is followed promptly.
+    sm = KeypointSmoother()
+    sm(0, base_v, base_j)
+    t, reached = 0, None
+    for i in range(1, 30):
+        t = i * 50
+        v = base_v + np.float32(min(t, 100) / 100 * 0.2)
+        fv, _ = sm(t, v, base_j)
+        if reached is None and float(np.abs(fv - v).max()) < 0.02:
+            reached = t
+    check("a fast move is tracked within 250 ms", reached is not None and reached <= 250,
+          f"within 10% after {reached} ms")
+
+    # Stale packets don't move it; a long gap restarts it; t_ms wrap is handled.
+    sm = KeypointSmoother()
+    first, _ = sm(1000, base_v, base_j)
+    stale, _ = sm(900, base_v + 1, base_j)
+    check("stale packet ignored", np.array_equal(first, stale))
+    jumped, _ = sm(5000, base_v + 1, base_j)
+    check("long gap restarts the filter", np.allclose(jumped, base_v + 1))
+    sm = KeypointSmoother()
+    sm(0xFFFFFFF0, base_v, base_j)
+    wrapped, _ = sm(0x20, base_v + 0.01, base_j)    # 48 ms later, across the wrap
+    check("t_ms wrap treated as a short step",
+          not np.allclose(wrapped, base_v + 0.01) and not np.allclose(wrapped, base_v))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Self-test for the FOMM conference")
     p.add_argument("--source", default=os.path.join(
         os.path.dirname(HERE), "LivePortrait", "assets", "examples", "source", "s6.jpg"))
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--cpu", action="store_true")
-    p.add_argument("--skip", nargs="*", default=[], choices=["protocol", "sync", "audio", "codec"])
+    p.add_argument("--skip", nargs="*", default=[], choices=["protocol", "sync", "audio", "codec", "smooth"])
     args = p.parse_args(argv)
 
     if "protocol" not in args.skip:
@@ -170,6 +219,8 @@ def main(argv=None):
         stage_audio()
     if "codec" not in args.skip:
         stage_codec(args.source, args.checkpoint, args.cpu)
+    if "smooth" not in args.skip:
+        stage_smooth()
     print()
     if _failures:
         print(f"{len(_failures)} check(s) FAILED: " + ", ".join(_failures))

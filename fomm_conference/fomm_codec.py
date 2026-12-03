@@ -25,6 +25,7 @@ package is installed. Without it, a Haar cascade (bundled with OpenCV) is the
 fallback.
 """
 
+import copy
 import logging
 import os
 import sys
@@ -357,16 +358,106 @@ class MotionEncoder:
         return self._cropper.crop(frame_bgr)
 
 
+# ── keypoint smoothing ───────────────────────────────────────────────────────
+
+# Defaults for the receiver's One-Euro filter, in the keypoints' own units
+# (positions in [-1, 1], Jacobian entries near 0..1). min_cutoff sets how hard a
+# still face is smoothed (lower = steadier, more lag); beta how quickly the
+# smoothing lets go as the face moves (higher = less lag on fast motion, e.g. lips).
+SMOOTH_MIN_CUTOFF = 1.0         # Hz
+SMOOTH_BETA = 3.5               # Hz per (unit / s)
+SMOOTH_D_CUTOFF = 1.0           # Hz, for the speed estimate itself
+
+#If lips seem slightly behind the voice, raise --smooth-beta to 3–4.
+#If a still face still shimmers, lower --smooth-min-cutoff to 0.5–0.7.
+#--no-smooth lets you compare before and after.
+
+class OneEuroFilter:
+    """The One-Euro filter (Casiez, Roussel & Vogel, CHI 2012), element-wise over
+    an array: a low-pass whose cutoff rises with the signal's speed, so jitter on
+    a still face is removed while real motion passes with little lag."""
+
+    def __init__(self, min_cutoff: float = SMOOTH_MIN_CUTOFF, beta: float = SMOOTH_BETA,
+                 d_cutoff: float = SMOOTH_D_CUTOFF):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.reset()
+
+    def reset(self) -> None:
+        self._x: Optional[np.ndarray] = None
+        self._dx: Optional[np.ndarray] = None
+
+    @staticmethod
+    def _alpha(cutoff, dt: float):
+        tau = 1.0 / (2.0 * np.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def __call__(self, x: np.ndarray, dt: Optional[float]) -> np.ndarray:
+        """Filter one sample taken `dt` seconds after the previous one. dt=None
+        (or a first sample) restarts the filter at x."""
+        x = np.asarray(x, dtype=np.float32)
+        if self._x is None or dt is None or dt <= 0:
+            self._x, self._dx = x.copy(), np.zeros_like(x)
+            return self._x.copy()
+        a_d = self._alpha(self.d_cutoff, dt)
+        self._dx = a_d * (x - self._x) / dt + (1 - a_d) * self._dx
+        a = self._alpha(self.min_cutoff + self.beta * np.abs(self._dx), dt)
+        self._x = (a * x + (1 - a) * self._x).astype(np.float32)
+        return self._x.copy()
+
+
+class KeypointSmoother:
+    """One-Euro filter over a motion stream's keypoints and Jacobians, timed by
+    the packets' capture clock (t_ms), not by arrival or render time: the
+    receiver renders only some of the packets, at uneven moments."""
+
+    MAX_GAP_MS = 500        # a longer silence (face lost, stream restart) starts afresh
+
+    def __init__(self, min_cutoff: float = SMOOTH_MIN_CUTOFF, beta: float = SMOOTH_BETA,
+                 d_cutoff: float = SMOOTH_D_CUTOFF):
+        self._filter = OneEuroFilter(min_cutoff, beta, d_cutoff)
+        self._t_ms: Optional[int] = None
+        self._out: Optional[tuple] = None
+
+    def reset(self) -> None:
+        self._filter.reset()
+        self._t_ms = None
+        self._out = None
+
+    def __call__(self, t_ms: int, value: np.ndarray, jacobian: np.ndarray) -> tuple:
+        """The smoothed (value, jacobian) for a packet captured at t_ms."""
+        dt = None
+        if self._t_ms is not None:
+            gap = (t_ms - self._t_ms) & 0xFFFFFFFF          # t_ms wraps at 2**32
+            gap = gap - 0x100000000 if gap >= 0x80000000 else gap
+            if gap <= 0 and self._out is not None:
+                return self._out                            # stale or repeated packet
+            if gap <= self.MAX_GAP_MS:
+                dt = gap / 1000.0
+        n = value.size
+        x = self._filter(np.concatenate([value.reshape(-1), jacobian.reshape(-1)]), dt)
+        self._t_ms = t_ms
+        self._out = (x[:n].reshape(value.shape), x[n:].reshape(jacobian.shape))
+        return self._out
+
+
 # ── receiver ─────────────────────────────────────────────────────────────────
 
 class AvatarRenderer:
-    """Holds one peer's source portrait and re-synthesises them from motion packets."""
+    """Holds one peer's source portrait and re-synthesises them from motion packets.
+
+    Incoming keypoints pass through a One-Euro filter (`smoothing`) before use,
+    which removes the detector's frame-to-frame tremble. Pass smoothing=None to
+    render the raw packets."""
 
     def __init__(self, engine: FommEngine, source_rgb: np.ndarray,
-                 driving_multiplier: float = 1.0, adapt_scale: bool = True):
+                 driving_multiplier: float = 1.0, adapt_scale: bool = True,
+                 smoothing: Optional[KeypointSmoother] = None):
         self.engine = engine
         self.driving_multiplier = driving_multiplier
         self.adapt_scale = adapt_scale
+        self._smoother = smoothing
 
         rgb = cv2.resize(center_square(source_rgb), (RENDER_SIZE, RENDER_SIZE),
                          interpolation=cv2.INTER_AREA)
@@ -379,16 +470,20 @@ class AvatarRenderer:
         self.last_frame_bgr = self.source_bgr_256       # until the first render
 
     def reset_reference(self) -> None:
-        self._ref = None
+        with self.engine.lock:
+            self._ref = None
 
     def inherit_reference(self, previous: "AvatarRenderer") -> None:
         """Keep the neutral pose `previous` was calibrated to. It describes the
         person driving, not the portrait, so it survives a change of portrait;
-        only the motion scale is worked out again for the new face."""
-        ref = previous._ref
-        if ref is not None:
-            with self.engine.lock, torch.no_grad():
+        only the motion scale is worked out again for the new face. The
+        smoothing state carries over too, so the switch does not jolt."""
+        with self.engine.lock, torch.no_grad():
+            ref = previous._ref
+            if ref is not None:
                 self._set_reference(ref["value"], ref["jacobian"])
+            if self._smoother is not None and previous._smoother is not None:
+                self._smoother = copy.deepcopy(previous._smoother)
 
     def _set_reference(self, value: torch.Tensor, jacobian: torch.Tensor) -> None:
         scale = 1.0
@@ -408,11 +503,19 @@ class AvatarRenderer:
     def render(self, pkt) -> np.ndarray:
         """Compose an incoming MotionPacket against the source and decode a frame."""
         device = self.engine.device
-        value = torch.from_numpy(pkt.value).to(device).float().reshape(1, -1, 2)
-        jacobian = torch.from_numpy(pkt.jacobian).to(device).float().reshape(1, -1, 2, 2)
-
         with self.engine.lock, torch.no_grad():
-            if self._ref is None or pkt.calibrate:
+            new_ref = self._ref is None or pkt.calibrate
+            np_value, np_jacobian = pkt.value, pkt.jacobian
+            if self._smoother is not None:
+                if new_ref:
+                    # The neutral pose is this exact frame, not a blend with
+                    # whatever came before it.
+                    self._smoother.reset()
+                np_value, np_jacobian = self._smoother(pkt.t_ms, np_value, np_jacobian)
+            value = torch.from_numpy(np_value).to(device).float().reshape(1, -1, 2)
+            jacobian = torch.from_numpy(np_jacobian).to(device).float().reshape(1, -1, 2, 2)
+
+            if new_ref:
                 self._set_reference(value, jacobian)
             ref = self._ref
             kp_driving = {

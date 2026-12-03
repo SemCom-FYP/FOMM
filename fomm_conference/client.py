@@ -53,9 +53,9 @@ from .opus_codec import SAMPLE_RATE
 from .media import (AVSync, CameraReader, LatestSlot, MicReader,
                     MotionJitterBuffer, SpeakerMixer, list_devices,
                     probe_input_rate)
-from .fomm_codec import (DEFAULT_CONFIG, AvatarRenderer, FommEngine, MotionEncoder,
-                         decode_avatar_jpeg, default_checkpoint, encode_avatar_jpeg,
-                         load_avatar_rgb)
+from .fomm_codec import (DEFAULT_CONFIG, SMOOTH_BETA, SMOOTH_MIN_CUTOFF, AvatarRenderer,
+                         FommEngine, KeypointSmoother, MotionEncoder, decode_avatar_jpeg,
+                         default_checkpoint, encode_avatar_jpeg, load_avatar_rgb)
 from .peer import DEFAULT_STUN, NeuralPeer, RateMeter, build_ice_servers
 from .signaling import DEFAULT_PORT, SignalingClient
 
@@ -422,12 +422,18 @@ class ConferenceApp:
         self._self_renders.add(0)                    # counted; no bytes to add
         return True
 
+    def _new_renderer(self, rgb: np.ndarray) -> AvatarRenderer:
+        """A renderer for `rgb` with this client's motion settings."""
+        smoothing = (KeypointSmoother(self.args.smooth_min_cutoff, self.args.smooth_beta)
+                     if self.args.smooth else None)
+        return AvatarRenderer(self.engine, rgb, self.args.driving_multiplier,
+                              smoothing=smoothing)
+
     def _build_self_renderer(self) -> bool:
         """Pay the one-time F/W setup for your own portrait (~2 s on a GPU)."""
         try:
             with self._avatar_lock:         # not while the portrait is being changed
-                self.self_renderer = AvatarRenderer(self.engine, self.avatar_rgb,
-                                                    self.args.driving_multiplier)
+                self.self_renderer = self._new_renderer(self.avatar_rgb)
         except Exception as exc:
             self._notices.put(f"Can't preview your avatar: {exc}")
             log.warning("self preview unavailable: %s", exc)
@@ -475,8 +481,7 @@ class ConferenceApp:
                 jpeg = encode_avatar_jpeg(rgb, quality=self.args.avatar_quality)
                 previous = self.self_renderer
                 if previous is not None:
-                    renderer = AvatarRenderer(self.engine, rgb,
-                                              self.args.driving_multiplier)
+                    renderer = self._new_renderer(rgb)
                     renderer.inherit_reference(previous)
                     self.self_renderer = renderer
                 self.avatar_rgb, self.args.avatar = rgb, path
@@ -507,7 +512,7 @@ class ConferenceApp:
         """Off-loop: decode the peer's portrait and pay the one-time F/W setup."""
         try:
             rgb = decode_avatar_jpeg(jpeg)
-            renderer = AvatarRenderer(self.engine, rgb, self.args.driving_multiplier)
+            renderer = self._new_renderer(rgb)
         except Exception as exc:
             remote.status = f"avatar failed: {exc}"
             log.warning("[%s] %s", remote.name, remote.status)
@@ -924,6 +929,15 @@ def parse_args(argv=None):
     g.add_argument("--no-crop", action="store_true",
                    help="Skip face detection (fastest; needs the face to fill the frame)")
     g.add_argument("--driving-multiplier", type=float, default=1.0)
+    g.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=True,
+                   help="One-Euro filter the keypoints you receive before rendering: "
+                        "removes the face's frame-to-frame tremble (default: on)")
+    g.add_argument("--smooth-min-cutoff", type=float, default=SMOOTH_MIN_CUTOFF,
+                   help="Smoothing of a still face, in Hz: lower is steadier but lags more "
+                        f"(default: {SMOOTH_MIN_CUTOFF})")
+    g.add_argument("--smooth-beta", type=float, default=SMOOTH_BETA,
+                   help="How fast smoothing lets go as the face moves: higher keeps quick "
+                        f"motion such as lips crisper, lower is steadier (default: {SMOOTH_BETA})")
     g.add_argument("--max-render-fps", type=float, default=0,
                    help="Cap the render rate per remote peer (0 = as fast as the GPU allows)")
     g.add_argument("--decode-every", type=int, default=1, choices=DECODE_EVERY_LEVELS,
