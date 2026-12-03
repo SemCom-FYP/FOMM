@@ -47,6 +47,13 @@ from modules.keypoint_detector import KPDetector             # noqa: E402
 log = logging.getLogger("fomm_codec")
 
 RENDER_SIZE = 256
+
+# Crop framing, as fractions of the detected face box (which runs from about the
+# forehead to the chin). The crop is (1 + FACE_MARGIN) face boxes wide and its
+# centre sits FACE_LIFT above the face's, leaving room for hair and the top of the
+# head. Portrait and webcam share these: FOMM expects both framed alike.
+FACE_MARGIN = 1.0
+FACE_LIFT = 0.15
 DEFAULT_CONFIG = os.path.join(FOMM_ROOT, "config", "vox-256.yaml")
 
 
@@ -128,12 +135,19 @@ def _square_box(cx: float, cy: float, side: float, shape) -> tuple:
 
 
 class _BoxCropper:
-    """Shared box bookkeeping: smoothing, cropping, reset."""
+    """Shared box bookkeeping: framing, smoothing, cropping, reset."""
 
-    def __init__(self, margin: float = 0.4, smoothing: float = 0.4):
+    def __init__(self, margin: float = FACE_MARGIN, smoothing: float = 0.4,
+                 lift: float = FACE_LIFT):
         self.margin = margin
+        self.lift = lift
         self.smoothing = smoothing
         self.box: Optional[tuple] = None            # (x0, y0, side)
+
+    def _frame_face(self, cx: float, cy: float, size: float, shape) -> None:
+        """Move the crop towards a face centred on (cx, cy), `size` across."""
+        self._update(_square_box(cx, cy - self.lift * size,
+                                 size * (1 + self.margin), shape))
 
     def _update(self, box: tuple) -> None:
         if self.box is None:
@@ -156,8 +170,9 @@ class FaceCropper(_BoxCropper):
     """Haar-cascade face box, smoothed, expanded to a square with a margin.
     The fallback when InsightFace is not available."""
 
-    def __init__(self, margin: float = 0.4, smoothing: float = 0.4):
-        super().__init__(margin, smoothing)
+    def __init__(self, margin: float = FACE_MARGIN, smoothing: float = 0.4,
+                 lift: float = FACE_LIFT):
+        super().__init__(margin, smoothing, lift)
         path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         self._detector = cv2.CascadeClassifier(path)
         if self._detector.empty():
@@ -170,8 +185,7 @@ class FaceCropper(_BoxCropper):
         if len(faces) == 0:
             return False
         x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-        self._update(_square_box(x + w / 2, y + h / 2,
-                                 max(w, h) * (1 + self.margin), frame_bgr.shape))
+        self._frame_face(x + w / 2, y + h / 2, max(w, h), frame_bgr.shape)
         return True
 
     def track(self, frame_bgr: np.ndarray) -> bool:
@@ -220,8 +234,9 @@ class LandmarkCropper(_BoxCropper):
     `det_interval` frames and the 106-point landmark model follows it frame to
     frame in between, boxed from the previous frame's landmarks."""
 
-    def __init__(self, app, lock=None, margin: float = 0.4, smoothing: float = 0.4):
-        super().__init__(margin, smoothing)
+    def __init__(self, app, lock=None, margin: float = FACE_MARGIN,
+                 smoothing: float = 0.4, lift: float = FACE_LIFT):
+        super().__init__(margin, smoothing, lift)
         self._app = app
         self._landmarker = app.models["landmark_2d_106"]
         self._lock = lock or threading.RLock()
@@ -235,8 +250,8 @@ class LandmarkCropper(_BoxCropper):
         self._lmk = lmk
         lo, hi = lmk.min(axis=0), lmk.max(axis=0)
         cx, cy = (lo + hi) / 2
-        side = float((hi - lo).max()) * LANDMARK_TO_HAAR * (1 + self.margin)
-        self._update(_square_box(cx, cy, side, shape))
+        size = float((hi - lo).max()) * LANDMARK_TO_HAAR
+        self._frame_face(cx, cy, size, shape)
         return True
 
     def detect(self, frame_bgr: np.ndarray) -> bool:
@@ -418,7 +433,7 @@ class AvatarRenderer:
 # ── avatar image helpers ─────────────────────────────────────────────────────
 
 def load_avatar_rgb(path: str) -> np.ndarray:
-    """The portrait, cropped to a square around the face with the same framing the
+    """The portrait, cropped to a square around the head with the same framing the
     webcam crop uses — FOMM animates a face-sized crop, not a whole photo."""
     if not os.path.exists(path):
         raise FileNotFoundError(path)

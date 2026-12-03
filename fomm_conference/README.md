@@ -59,9 +59,10 @@ jacobian_new = jacobian_driving · inv(jacobian_initial) · jacobian_source
 calibrate flag (**R** in the call). `scale` is the ratio of the two keypoint
 convex hulls, so a small face in the portrait doesn't get a large face's motion.
 
-The portrait is cropped around the face the same way as the webcam, because FOMM
-animates a face-sized crop and is sensitive to framing differences between
-source and driving.
+The portrait is cropped around the head the same way as the webcam, because FOMM
+animates a head-sized crop and is sensitive to framing differences between
+source and driving. The crop is set by `FACE_MARGIN` and `FACE_LIFT` in
+`fomm_codec.py`; it cannot add anything a photo has already cut off.
 
 ## Changing your portrait during a call
 

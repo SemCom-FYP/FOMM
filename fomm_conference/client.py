@@ -165,8 +165,7 @@ class ConferenceApp:
         self.self_slot = LatestSlot()
         self.self_motion = LatestSlot()             # newest own packet, for the self render
         self.self_view = "avatar"                   # which one fills the tile: avatar | camera
-        self._self_frames = 0
-        self._self_render_ms = 0.0
+        self._self_renders = RateMeter()             # for the self render fps
 
         # Audio: Opus through the translation server (audio_relay.py). The relay
         # is built now so a missing Opus library fails at start, and connects once
@@ -373,8 +372,7 @@ class ConferenceApp:
         except Exception as exc:
             log.debug("self render failed: %s", exc)
             return True
-        self._self_render_ms = (time.perf_counter() - now) * 1000
-        self._self_frames += 1
+        self._self_renders.add(0)                    # counted; no bytes to add
         return True
 
     def _build_self_renderer(self) -> bool:
@@ -724,10 +722,9 @@ class ConferenceApp:
         # Derived from the same meter as the bitrate, so the two always agree —
         # frames dropped for a missing face show up in both.
         subtitle = (f"{self._tx_video.pps():.1f} fps sent   "
-                    f"extract {self._extract_ms:.0f} ms   "
-                    f"{P.MOTION_PACKET_SIZE} B/frame")
+                    f"extract {self._extract_ms:.0f} ms")
         if renderer is not None:
-            subtitle += f"   self render {self._self_render_ms:.0f} ms"
+            subtitle += f"   self render {self._self_renders.pps():.1f} fps"
 
         if self.self_view == "avatar" and generated is not None:
             image, inset = generated, camera
