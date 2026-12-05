@@ -127,6 +127,8 @@ class Tile:
     badge: str = ""                      # chip in the top-left corner
     badge_color: str = ACCENT
     caption: str = ""                    # translated speech, above the name
+    sharpen: Optional[float] = None      # not None: Lanczos-upscale `image` to the
+                                         # tile's pixels, then unsharp-mask this much
 
 
 @dataclass(frozen=True)
@@ -243,6 +245,48 @@ def to_qimage(bgr: np.ndarray) -> QImage:
     if arr.shape[2] == 4:
         arr = np.ascontiguousarray(arr[..., :3])
     return QImage(arr.data, w, h, arr.strides[0], QImage.Format_BGR888).copy()
+
+
+# ── upscaling the generated face ─────────────────────────────────────────────
+
+# The generator's 256 px frames look soft when Qt stretches them bilinearly, so
+# they are resized to the pixels actually on screen with Lanczos and sharpened.
+UPSCALE_MAX_PX = 1024           # longest side; Qt covers anything beyond
+SHARPEN_AMOUNT = 0.5
+_UPSCALE_CACHE_SIZE = 32
+_upscale_cache: dict = {}       # key -> (source frame, QImage); GUI thread only
+
+
+def upscale_sharpen(bgr: np.ndarray, scale: float, sharpen: float) -> np.ndarray:
+    """`bgr` enlarged `scale` times with Lanczos, then unsharp-masked."""
+    h, w = bgr.shape[:2]
+    out = cv2.resize(bgr, (int(round(w * scale)), int(round(h * scale))),
+                     interpolation=cv2.INTER_LANCZOS4)
+    if sharpen > 0:
+        # The blur radius grows with the enlargement, as the softness does.
+        blur = cv2.GaussianBlur(out, (0, 0), max(0.8, 0.5 * scale))
+        out = cv2.addWeighted(out, 1.0 + sharpen, blur, -sharpen, 0)
+    return out
+
+
+def _upscaled(p: QPainter, target: QRectF, bgr: np.ndarray, sharpen: float):
+    """The QImage to draw `bgr` into `target` with, enlarged here if the screen
+    needs more pixels than it has. Cached: the window repaints more often than
+    new frames arrive."""
+    h, w = bgr.shape[:2]
+    scale = max(target.width() / w, target.height() / h) * p.device().devicePixelRatioF()
+    scale = min(scale, UPSCALE_MAX_PX / max(w, h))
+    if scale <= 1.05:
+        return bgr                              # nothing worth enlarging
+    key = (id(bgr), int(round(w * scale)), sharpen)
+    hit = _upscale_cache.get(key)
+    if hit is not None and hit[0] is bgr:
+        return hit[1]
+    img = to_qimage(upscale_sharpen(bgr, scale, sharpen))
+    while len(_upscale_cache) >= _UPSCALE_CACHE_SIZE:
+        del _upscale_cache[next(iter(_upscale_cache))]      # oldest first
+    _upscale_cache[key] = (bgr, img)
+    return img
 
 
 def _draw_cover(p: QPainter, target: QRectF, img, radius: float = 0.0):
@@ -396,7 +440,10 @@ def paint_tile(p: QPainter, t: Tile, r: QRectF):
     p.save()
     p.setClipPath(path)
     if t.image is not None:
-        _draw_cover(p, r, t.image)
+        image = t.image
+        if t.sharpen is not None:
+            image = _upscaled(p, r, image, t.sharpen)
+        _draw_cover(p, r, image)
         _bottom_shade(p, r, bottom_h + 30, 200)
     else:
         p.fillRect(r, QColor(SURFACE))
