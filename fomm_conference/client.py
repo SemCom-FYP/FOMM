@@ -93,6 +93,10 @@ CAPTION_KEEP = 3             # utterances kept; the tile shows the newest lines
 # the round-robin can spend on the rest of the room (and on self-preview).
 DECODE_EVERY_LEVELS = [1, 2, 3, 4]
 
+# A peer who sends no motion for this long (no face in their camera, or a stalled
+# link) is shown as their reference image rather than frozen on the last frame.
+NO_MOTION_TIMEOUT_S = 1.0
+
 
 class CaptionTrack:
     """The translated text of one participant's recent speech. Written by the
@@ -149,6 +153,7 @@ class RemoteState:
     last_seq: int = -1
     lost: int = 0
     due_count: int = 0           # due packets seen, for the decode-every cadence
+    last_motion_at: float = 0.0  # perf_counter of the newest motion received or due
 
 
 class ConferenceApp:
@@ -390,6 +395,7 @@ class ConferenceApp:
                     continue
                 work = True
                 last_render[remote.peer_id] = now
+                remote.last_motion_at = time.perf_counter()
                 remote.due_count += 1
                 if remote.due_count % self.decode_every != 0:
                     continue        # tile keeps showing renderer.last_frame_bgr
@@ -586,6 +592,7 @@ class ConferenceApp:
                 if 1 < gap < 1000:
                     r.lost += gap - 1
             r.last_seq = pkt.seq
+            r.last_motion_at = time.perf_counter()
             r.pending_motion.put(pkt)
 
         def on_avatar(pid, data):
@@ -818,7 +825,9 @@ class ConferenceApp:
         renderer = self.self_renderer if self.self_preview else None
         generated = None
         if renderer is not None:
-            generated = renderer.last_frame_bgr
+            # With no face to drive it, the avatar goes back to the reference image.
+            generated = (renderer.source_bgr_256 if status == "noface"
+                         else renderer.last_frame_bgr)
 
         # Derived from the same meter as the bitrate, so the two always agree —
         # frames dropped for a missing face show up in both.
@@ -854,7 +863,12 @@ class ConferenceApp:
 
     def _remote_tile(self, remote: RemoteState) -> ui.Tile:
         peer = self.peers.get(remote.peer_id)
-        image = remote.renderer.last_frame_bgr if remote.renderer is not None else None
+        renderer = remote.renderer
+        image = renderer.last_frame_bgr if renderer is not None else None
+        idle = (renderer is not None and remote.last_motion_at > 0
+                and time.perf_counter() - remote.last_motion_at > NO_MOTION_TIMEOUT_S)
+        if idle:
+            image = renderer.source_bgr_256
 
         if peer is not None:
             v_kbps, a_kbps = peer.stats_rx.kbps()
@@ -871,6 +885,8 @@ class ConferenceApp:
                 and self.speaker.backlog_ms(remote.peer_id) > 0):
             remote.captions.keep_alive()
         return ui.Tile(title=remote.name, image=image, subtitle=subtitle,
+                       badge="No face · reference image" if idle else "",
+                       badge_color=ui.RED,
                        caption=remote.captions.text(),
                        status=remote.status or "waiting…",
                        accent=ui.GREEN if remote.renderer is not None else ui.AMBER)
