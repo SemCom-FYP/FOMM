@@ -54,19 +54,22 @@ RTC_CHANNEL_ID = 1                          # pre-negotiated "voice" channel, bo
 RTC_PACKET_LIFETIME_MS = 300
 RTC_BACKPRESSURE_BYTES = 32 * 1024
 
-# The 36 languages the translation server can speak (SPEECH_OUTPUT_LANGS in
-# translation_server/src/engine.py), for the lobby's language lists.
+# The languages of the Nemotron translation server (nemotron_server/languages.py),
+# for the lobby's language lists.
 LANG_NAMES = {
-    "ar": "Arabic", "bn": "Bengali", "ca": "Catalan", "zh": "Chinese",
+    "ar": "Arabic", "bg": "Bulgarian", "zh": "Chinese", "hr": "Croatian",
     "cs": "Czech", "da": "Danish", "nl": "Dutch", "en": "English",
     "et": "Estonian", "fi": "Finnish", "fr": "French", "de": "German",
-    "hi": "Hindi", "id": "Indonesian", "it": "Italian", "ja": "Japanese",
-    "ko": "Korean", "mt": "Maltese", "fa": "Persian", "pl": "Polish",
-    "pt": "Portuguese", "ro": "Romanian", "ru": "Russian", "sk": "Slovak",
-    "es": "Spanish", "sw": "Swahili", "sv": "Swedish", "tl": "Tagalog",
-    "te": "Telugu", "th": "Thai", "tr": "Turkish", "uk": "Ukrainian",
-    "ur": "Urdu", "uz": "Uzbek", "vi": "Vietnamese", "cy": "Welsh",
+    "el": "Greek", "hi": "Hindi", "hu": "Hungarian", "id": "Indonesian",
+    "it": "Italian", "ja": "Japanese", "ko": "Korean", "lv": "Latvian",
+    "lt": "Lithuanian", "pl": "Polish", "pt": "Portuguese", "ro": "Romanian",
+    "ru": "Russian", "sk": "Slovak", "sl": "Slovenian", "es": "Spanish",
+    "sv": "Swedish", "tr": "Turkish", "uk": "Ukrainian", "vi": "Vietnamese",
 }
+# What Nemotron recognises ("I speak"): the voice model's extra five are not.
+SPEAK_LANGS = tuple(c for c in LANG_NAMES if c not in ("el", "id", "lv", "lt", "sl"))
+# What the server's voice (Supertonic) speaks ("I want to hear"): all but Chinese.
+HEAR_LANGS = tuple(c for c in LANG_NAMES if c != "zh")
 
 
 def lang_name(code: str) -> str:

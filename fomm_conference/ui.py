@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QPushButton, QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
 
-from .audio_relay import LANG_NAMES
+from .audio_relay import HEAR_LANGS, LANG_NAMES, SPEAK_LANGS
 
 # ── palette ──────────────────────────────────────────────────────────────────
 
@@ -1062,11 +1062,13 @@ class LobbyDialog(QDialog):
         lay.addWidget(self.name_edit)
         lay.addSpacing(6)
 
-        languages = sorted(LANG_NAMES.items(), key=lambda kv: kv[1])
+        def named(codes):
+            return sorted(((c, LANG_NAMES[c]) for c in codes), key=lambda kv: kv[1])
         lang_row = QHBoxLayout()
         lang_row.setSpacing(12)
-        self.speaks_box = _language_box(languages, speaks)
-        self.hear_box = _language_box([("", "Original voices")] + languages, hear)
+        self.speaks_box = _language_box(named(SPEAK_LANGS), speaks, "en")
+        self.hear_box = _language_box([("", "Original voices")] + named(HEAR_LANGS),
+                                      hear, "")
         for title, box in (("I speak", self.speaks_box),
                            ("I want to hear", self.hear_box)):
             column = QVBoxLayout()
@@ -1439,15 +1441,14 @@ class LobbyDialog(QDialog):
         super().done(code)
 
 
-def _language_box(items: list, selected: str) -> QComboBox:
-    """A drop-down of (code, name) pairs with `selected` chosen. A code that is
-    not listed (typed on the command line) is added rather than silently lost."""
+def _language_box(items: list, selected: str, fallback: str) -> QComboBox:
+    """A drop-down of (code, name) pairs with `selected` chosen, or `fallback`
+    when it is not listed (an unsupported saved or command-line choice)."""
     box = QComboBox()
     for code, name in items:
         box.addItem(name, code)
-    if box.findData(selected) < 0:
-        box.addItem(selected, selected)
-    box.setCurrentIndex(box.findData(selected))
+    index = box.findData(selected)
+    box.setCurrentIndex(index if index >= 0 else box.findData(fallback))
     box.setMaxVisibleItems(12)
     return box
 
