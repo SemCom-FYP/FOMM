@@ -812,10 +812,6 @@ class ConferenceApp:
             "change_image"))
         return controls + ui.CALL_CONTROLS
 
-    def _sharpen(self) -> Optional[float]:
-        """The `Tile.sharpen` setting for a generated face."""
-        return max(0.0, self.args.sharpen) if self.args.upscale else None
-
     def _self_tile(self) -> ui.Tile:
         slot = self.self_slot.peek()
         status, camera = slot if slot else ("waiting", None)
@@ -847,8 +843,6 @@ class ConferenceApp:
         return ui.Tile(
             title=f"{self.args.name} (you)",
             image=image,
-            # Only the generated face is enlarged; the camera has real detail.
-            sharpen=self._sharpen() if image is generated else None,
             subtitle=subtitle,
             status="starting camera…",
             accent=ui.GREEN if status == "ok" else ui.RED,
@@ -877,7 +871,6 @@ class ConferenceApp:
                 and self.speaker.backlog_ms(remote.peer_id) > 0):
             remote.captions.keep_alive()
         return ui.Tile(title=remote.name, image=image, subtitle=subtitle,
-                       sharpen=self._sharpen(),
                        caption=remote.captions.text(),
                        status=remote.status or "waiting…",
                        accent=ui.GREEN if remote.renderer is not None else ui.AMBER)
@@ -1008,12 +1001,6 @@ def parse_args(argv=None):
     g.add_argument("--segmenter", choices=SEGMENTERS, default="auto",
                    help="Person segmentation for --fix-background, run once per portrait "
                         "(auto = MediaPipe, else rembg)")
-    g.add_argument("--upscale", action=argparse.BooleanOptionalAction, default=True,
-                   help="Enlarge generated faces to the tile's pixels with Lanczos and "
-                        "sharpen them, instead of a plain stretch (default: on)")
-    g.add_argument("--sharpen", type=float, default=ui.SHARPEN_AMOUNT,
-                   help="Unsharp-mask strength after --upscale, 0 = none "
-                        f"(default: {ui.SHARPEN_AMOUNT})")
     g.add_argument("--max-render-fps", type=float, default=0,
                    help="Cap the render rate per remote peer (0 = as fast as the GPU allows)")
     g.add_argument("--decode-every", type=int, default=1, choices=DECODE_EVERY_LEVELS,
