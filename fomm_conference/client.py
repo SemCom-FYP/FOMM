@@ -270,7 +270,14 @@ class ConferenceApp:
             cap_t_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
 
             t0 = time.perf_counter()
-            state = self.encoder.extract(frame)
+            try:
+                state = self.encoder.extract(frame)
+            except Exception:
+                # One bad frame must not kill the capture thread (and with it
+                # our video for the rest of the call).
+                log.exception("motion extraction failed; resetting the face tracker")
+                self.encoder.reset_tracking()
+                state = None
             self._extract_ms = (time.perf_counter() - t0) * 1000
             if state is None:
                 self.self_slot.put(("noface", frame))

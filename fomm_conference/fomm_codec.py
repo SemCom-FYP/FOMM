@@ -201,6 +201,9 @@ class _BoxCropper:
             return None
         x0, y0, side = box
         H, W = frame_bgr.shape[:2]
+        side = min(side, W, H)
+        if side < 8:                # degenerate box: nothing worth resizing
+            return None
         x0, y0 = min(max(x0, 0), W - side), min(max(y0, 0), H - side)
         return frame_bgr[y0:y0 + side, x0:x0 + side]
 
@@ -242,6 +245,11 @@ class FaceCropper(_BoxCropper):
 # did before. Avatar and webcam go through the same cropper, so what matters most
 # is that the two match each other.
 LANDMARK_TO_HAAR = 1.15
+
+# Landmarks spanning less than this (in pixels) are not a usable face. Tracking
+# boxes each frame from the previous frame's landmarks, so one bad, shrunken
+# result would otherwise feed on itself until the crop collapses to nothing.
+MIN_FACE_PX = 40
 
 _if_lock = threading.Lock()
 _if_state: dict = {}            # "app", or "error"
@@ -289,10 +297,15 @@ class LandmarkCropper(_BoxCropper):
         self._lmk = None
 
     def _accept(self, lmk: np.ndarray, shape) -> bool:
-        self._lmk = lmk
         lo, hi = lmk.min(axis=0), lmk.max(axis=0)
         cx, cy = (lo + hi) / 2
+        H, W = shape[:2]
         size = float((hi - lo).max()) * LANDMARK_TO_HAAR
+        if (not np.isfinite(lmk).all() or size < MIN_FACE_PX
+                or not (0 <= cx < W and 0 <= cy < H)):
+            self._lmk = None        # next frame runs a full detection
+            return False
+        self._lmk = lmk
         self._frame_face(cx, cy, size, shape)
         return True
 
@@ -325,7 +338,10 @@ class LandmarkCropper(_BoxCropper):
         except Exception as exc:
             log.debug("tracking lost: %s", exc)
             return self.detect(frame_bgr)
-        return self._accept(lmk, frame_bgr.shape)
+        if self._accept(lmk, frame_bgr.shape):
+            return True
+        log.debug("tracking drifted to an implausible face; re-detecting")
+        return self.detect(frame_bgr)
 
 
 def make_cropper(engine: Optional["FommEngine"] = None, **kw) -> _BoxCropper:
@@ -396,7 +412,11 @@ class MotionEncoder:
                 self.reset_tracking()
                 return None
         self._since_detect += 1
-        return self._cropper.crop(frame_bgr)
+        crop = self._cropper.crop(frame_bgr)
+        if crop is None or crop.size == 0:
+            self.reset_tracking()
+            return None
+        return crop
 
 
 # ── keypoint smoothing ───────────────────────────────────────────────────────
